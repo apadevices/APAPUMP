@@ -5,7 +5,7 @@
 </p>
 
 **Autonomous filtration pump controller for APA Devices pool automation**
-· ![v1.3.3](https://img.shields.io/badge/version-1.3.3-blue)
+· ![v1.4.0](https://img.shields.io/badge/version-1.4.0-blue)
 · ![Platforms](https://img.shields.io/badge/platforms-AVR%20ESP8266%20ESP32%20STM32-brightgreen)
 
 ---
@@ -25,7 +25,7 @@
 - Midnight rollover via RTC epoch callback or 24-hour millis() fallback
 
 ### Follower devices
-- **UVC sanitizer** — ON before pump, OFF after (configurable pre/post delay)
+- **UVC lamp** — smart control: only when UV is useful, never in still water, lamp hours + starts, lamp failure detection ([details](#uvc-lamp-control)); or the classic pre/post follower
 - **AUX device** — plain follower (ozone etc.), or a **heat pump** in `HEATER_SIMPLE` / `HEATER_FULL` ([details](#heater-heat-pump-on-the-aux-relay))
 - **Solar valve** — follows the solar demand, also during a scheduled run; instantly closes in manual mode
 
@@ -41,9 +41,18 @@
 - Never heats without flow: off on any pump alarm; 10-minute minimum ON/OFF against compressor short-cycling
 - `HEATER_SIMPLE` (the heat pump's own thermostat regulates) or `HEATER_FULL` (the library is the thermostat)
 - Permit hook for a cheap-tariff input
+- Off during freeze protection — its short 5/10-min cycles would short-cycle the compressor (1.4.0)
+
+### UVC lamp
+- Runs only while the pump runs in AUTO, after a start delay; your permit callback decides when UV is useful
+- Minimum ON / OFF times — fewer starts, longer lamp life
+- UVC ON/OFF saved; OFF keeps the lamp dark for servicing
+- Lamp hours and starts counted and saved; `resetUVCLamp()` after a lamp change
+- Lamp failure detection from the current step at each switch-on (pump and lamp on one current sensor)
+- No lamp code linked unless you use it
 
 ### Saved settings
-- Solar mode, Max pool, AUX/heater mode, heater target and pressure ON/OFF survive a reboot ([details](#saved-settings))
+- Solar mode, Max pool, AUX/heater mode, heater target, pressure ON/OFF and UVC ON/OFF survive a reboot ([details](#saved-settings))
 
 ### Safety alarms
 - **Overcurrent** — learns the pump's own normal current, alarms at × 1.5; no pump rating to enter; silent with an external contactor ([details](#overcurrent-protection))
@@ -60,9 +69,10 @@
 - Clean pressure learned automatically on the first run; one call after each backwash re-learns it
 
 ### Engineering
-- **577 B SRAM** on Arduino Uno (example 01) — fits comfortably in 2 KB
-- 32 boolean flags / small modes packed into 4 bytes; all string literals in flash (`F()` macro)
-- EEPROM: 15 bytes, magic + version + checksum validation, persists target, clean pressure and settings
+- **608 B SRAM** on Arduino Uno (example 01) — fits comfortably in 2 KB
+- 40 boolean flags / small modes packed into 5 bytes; all string literals in flash (`F()` macro)
+- EEPROM: 15 bytes settings + 10 bytes UVC lamp block, each with magic + version + checksum validation
+- Pay for what you use: the UVC lamp code is linked only when a UVC mode is enabled
 - Zero `delay()` calls — every path returns within one `loop()` iteration
 - Designed to integrate with APADOSE and APALCDGUI via callback bridges — no coupling
 
@@ -103,7 +113,7 @@ Out of the box, the zero-arg constructor targets the APA Devices HMI board v1.0:
                                 │                                  │
                           [ STARTING ]                             │
                                 │                                  │
-                   UVC pre-delay (default 5 s)                     │
+                   UVC pre-delay (follower only)                   │
                                 │                                  │
                           [ RUNNING ] ◄── safety alarms checked:   │
                                 │         current · pressure ·     │
@@ -113,7 +123,7 @@ Out of the box, the zero-arg constructor targets the APA Devices HMI board v1.0:
                                 │                                  │
                          [ STOPPING ]                              │
                                 │                                  │
-          AUX lead ──► pump OFF ──► UVC post-delay ────────────────┘
+          AUX lead ──► pump OFF ──► UVC post-delay (follower) ─────┘
           (no AUX lead on FORCE_OFF or a pump alarm: AUX + pump OFF at once)
 ```
 
@@ -121,7 +131,9 @@ Out of the box, the zero-arg constructor targets the APA Devices HMI board v1.0:
 
 **Stops without the AUX lead (since 1.3.1):** `FORCE_OFF` and a latched pump alarm switch AUX and the
 pump off together — OFF means stop now, and a pump running dry or overloaded must not keep running for an
-after-run. Coming during a running lead, they cut it short. UVC still gets its post-delay.
+after-run. Coming during a running lead, they cut it short. A follower UVC still gets its post-delay.
+With smart control (`enableUVCControl()`) the lamp is off already when STOPPING begins — see
+[UVC lamp control](#uvc-lamp-control).
 
 ### Follower timing
 
@@ -135,6 +147,7 @@ AUX:                           ON───────────────OF
 ```
 
 `Ts` = moment the stop sequence begins. `pre` = `enableUVC(preDelayS, …)`. `lead` = `enableAux(…, stopLeadS)`. `post` = `enableUVC(…, postDelayS)`.
+The UVC row is the **follower** (`enableUVC()`). Smart control runs the lamp only inside RUNNING — see [UVC lamp control](#uvc-lamp-control).
 With `FORCE_OFF` or a latched pump alarm there is no `lead`: AUX and the pump go off at `Ts` (since 1.3.1).
 
 ### Priority engine
@@ -163,7 +176,7 @@ vent valve for overheating.
 PCF8574AT at I2C address 0x3C
 │
 ├─ P0 ── Pump relay              (always required)
-├─ P1 ── UVC relay               (optional — enableUVC())
+├─ P1 ── UVC relay               (optional — enableUVCControl() or enableUVC())
 ├─ P2 ── AUX relay               (optional — enableAux())
 └─ P3 ── Solar valve relay       (optional — enableSolar(…, useValve=true))
 │
@@ -282,8 +295,8 @@ pump.setManualAutoReset(true);
 Each follower is independent and optional. Wire the relay to the corresponding PCF bit (or GPIO pin), then call the enable method:
 
 ```cpp
-// UVC lamp: ON 5 s before pump, OFF 30 s after pump stops
-pump.enableUVC(5, 30);
+// UVC lamp: smart control (recommended) — see "UVC lamp control"
+pump.enableUVCControl(60, 30, 10);
 
 // AUX device: ON 10 s after pump starts, OFF 30 s before pump stops (plain follower)
 pump.enableAux(10, 30);
@@ -292,7 +305,156 @@ pump.enableAux(10, 30);
 pump.enableSolar(absorberTempCb, poolTempCb, /*useValve=*/true, ...);
 ```
 
-**UVC pre-delay** — when a pre-delay is configured, the pump enters STARTING state while UVC warms up. If the reason to start disappears during STARTING (e.g. schedule ends), the sequence is cancelled cleanly — UVC turns off and the pump never fires.
+**UVC follower pre-delay** (`enableUVC(pre, post)`) — when a pre-delay is configured, the pump enters STARTING state while UVC warms up. If the reason to start disappears during STARTING (e.g. schedule ends), the sequence is cancelled cleanly — UVC turns off and the pump never fires.
+
+---
+
+## UVC lamp control
+
+A UV-C lamp disinfects the water that flows through its housing. The simplest wiring — the lamp
+switched together with the pump — works, but it wastes lamp life and lets the lamp burn in still
+water. 1.4.0 adds **smart UVC control**: the lamp runs only when UV is useful, it is counted, and the
+library notices when it no longer draws current.
+
+### Two ways to drive the lamp
+
+| Call | Behaviour | Use when |
+|---|---|---|
+| `enableUVC(preDelayS, postDelayS)` | **Follower** (as before 1.4.0): lamp ON `pre` s before the pump, OFF `post` s after it | you want the old behaviour |
+| `enableUVC(0, 0)` | Plain follower: lamp exactly with the pump relay | a simple installation |
+| `enableUVCControl(startDelayS, minOnMin, minOffMin)` | **Smart control** — everything below | recommended |
+
+The last of the two calls wins. **Why the old defaults (5 s / 30 s) are not recommended:** they keep
+the lamp on before the pump starts and after it stops — in **still water**. A lamp without flow heats
+the water in its housing and ages the quartz sleeve and the seals. A UV-C lamp also needs 1–3 minutes
+to reach full output, so a 5 s head start does nothing for disinfection.
+
+### Smart control
+
+```cpp
+UvcPermit uvcPermit() {
+    if (dose.isShockActive()) return UVC_DENY_NOW;   // a shock must not lose chlorine in the lamp
+    return scheduleOn() ? UVC_ALLOW : UVC_DENY;       // UV during the filtration schedule
+}
+
+pump.enableUVCControl(60, 30, 10);    // on 60 s after the pump start, min ON 30 min, min OFF 10 min
+pump.setUVCPermitCallback(uvcPermit);
+```
+
+**The lamp is never on** while the pump is not running (STARTING, STOPPING, IDLE), in manual
+`FORCE_ON` / `FORCE_OFF`, during a latched pump alarm, or while UVC is switched OFF. Manual ON is a
+service run — someone may be working at the equipment — so the lamp stays dark there too.
+
+Within that, **your permit callback** decides when UV is wanted:
+
+| Answer | Meaning | Example |
+|---|---|---|
+| `UVC_ALLOW` | the lamp may run | a schedule slot is active |
+| `UVC_DENY` | the lamp stops, but only after its **minimum ON time** | the slot ended, the water cooled |
+| `UVC_DENY_NOW` | the lamp stops **at once** | a shock started |
+
+No callback (`nullptr`) = always `UVC_ALLOW`. The callback is called on every `update()`: keep it fast
+(read cached values, no sensor I/O).
+
+**Fewer starts = longer lamp life.** Frequent switching wears a UV lamp faster than burning time, so:
+
+- **start delay** (`startDelayS`, default 60 s) — the lamp waits until water really flows;
+- **minimum ON** (`minOnMin`, default 30 min) — once on, a short `UVC_DENY` does not switch it off;
+- **minimum OFF** (`minOffMin`, default 10 min) — the lamp rests before the next start
+  (not checked for the first start after a boot).
+
+The pump itself is not affected: the lamp never starts, extends or stops a pump run.
+
+### UVC ON/OFF (saved)
+
+```cpp
+pump.setUVCEnabled(false);   // saved: the lamp stays dark until set ON again
+```
+
+OFF switches the lamp off **at once** and keeps it off — for servicing the UV unit, or a pool without a
+lamp. It applies to both the follower and smart control and survives a reboot (settings byte, bit 5).
+It is stored inverted ("OFF" = 1), so a board saved by 1.3.x reads "ON" and nothing changes silently.
+A product shipped without a lamp sets it once: `if (!pump.hasSavedSettings()) pump.setUVCEnabled(false);`
+
+### Lamp hours and starts
+
+| Getter | What | Saved |
+|---|---|---|
+| `getUVCLampHours()` | whole hours the lamp burned | once per full hour — a power cut loses under 1 h |
+| `getUVCStarts()` | lamp switch-ons | at every start (a few writes a day) |
+
+Counted in both modes (the lamp only burns while the pump runs, so minutes come from the pump's runtime
+counter — accurate to about a minute per start). Call `resetUVCLamp()` **after a lamp change**: hours,
+starts and the learned lamp current go back to 0.
+
+**The library counts, your sketch decides** when to replace the lamp. Pool UV lamps typically last about
+8 000–9 000 hours and many makers say "replace before every season". A sketch can warn by hours, by
+seasons or by date — see APA-CONTROLLER for an example of all three.
+
+### Lamp failure detection
+
+A dead lamp, ballast, fuse or cable is invisible — the pump runs, the water looks fine, and the pool goes
+green weeks later. If **the pump and the UV lamp are powered through the same current sensor**, smart
+control checks the lamp at every switch-on:
+
+1. **Who measures, who compares.** The current is measured by your sensor library (e.g. APASENSE:
+   ACS712 on the ADS1015, `adc.getCurrent()`), and APAPUMP reads it through the `setCurrentCallback()`
+   you already set for overcurrent protection. Only APAPUMP knows the moment the lamp relay switches, so
+   it does the comparison. No extra wiring in the sketch.
+2. **Before:** the current is averaged for `APAPUMP_UVC_AVG_SEC` (2 s) just before the switch-on — the
+   lamp waits these 2 s.
+3. **After:** averaged again for 2 s, starting `APAPUMP_UVC_MEASURE_SEC` (10 s) after the switch-on (the
+   ballast strikes, the lamp warms up). **Step** = after − before.
+   - Why averaging: the sensor gives a new RMS value only every 32 samples, one ADC step is about 30 mA,
+     and the samples catch random points of the 50 Hz wave. A single before/after pair is too noisy for a
+     0.1–0.2 A lamp step. Fewer than `APAPUMP_UVC_AVG_MIN_N` (5) readings in a window → no verdict.
+   - If another relay (heat pump, solar valve) switched during the windows → no verdict.
+4. **Learning:** the first `APAPUMP_UVC_LEARN_STARTS` (3) steps are averaged into the lamp's normal
+   current (saved). A working lamp is assumed — call `resetUVCLamp()` after every lamp change.
+5. **Check:** a later step below `APAPUMP_UVC_FAIL_PCT` (50 %) of the learned one →
+   `UVC_HEALTH_NO_CURRENT`, a normal step → `UVC_HEALTH_OK`. A status message reports every change.
+   The library raises **no alarm** — your sketch turns `getUVCHealth()` into a warning.
+
+| `getUVCHealth()` | Meaning |
+|---|---|
+| `UVC_HEALTH_UNKNOWN` | not learned yet, no current sensor, or the lamp is too small to see |
+| `UVC_HEALTH_OK` | the last switch-on drew the learned lamp current |
+| `UVC_HEALTH_NO_CURRENT` | the last switch-on drew almost nothing: lamp, ballast, fuse or cable |
+
+**Limits — please read:**
+- **Lamps below about 20 W** (a step under `APAPUMP_UVC_MIN_STEP_A`, 0.08 A) are below the sensor's
+  resolution: health stays UNKNOWN, no false alarms.
+- **Ageing is not detected.** An old lamp draws the same current but gives much less UV-C. Lamp hours
+  (and seasons) are the only practical measure without a UV-C sensor port on the housing.
+- Health is checked at switch-on only; it starts as UNKNOWN after each boot until the next lamp start.
+- The follower mode (`enableUVC()`) has no failure check: its lamp switches with the pump, so there is
+  no clean moment to measure.
+
+### Overcurrent protection with a lamp on the same sensor
+
+A lamp switching on during a pump run raises the measured current by its own draw. So:
+- after **every lamp switch** the overcurrent check and the current learning pause for
+  `APAPUMP_CURRENT_SETTLE_SEC` (30 s) — a lamp switch is never mistaken for an overload (pressure checks
+  are not paused: a lamp does not change the pressure);
+- once the lamp's current is learned, it is **subtracted** while the lamp is on, so the pump's learned
+  current stays the pump's own and does not jump with the lamp. Before that, the pump baseline slowly
+  absorbs the lamp current — harmless, the overload limit is 1.5 × baseline.
+
+### Wiring (APA HMI board)
+
+| Output | PCF bit | Relay | Load |
+|---|---|---|---|
+| Pump | P0 | RELAY-1, own fuse | pump motor (or contactor coil) |
+| UVC lamp | P1 | RELAY-2, own fuse | UV ballast, 230 V switched directly |
+
+For failure detection both outputs must take their supply through the current sensor (on the APA board
+they share the 230 V input behind the ACS712).
+
+### Memory cost
+
+All lamp code (counters, EEPROM block, smart control, failure check) is reached only after
+`enableUVC()` or `enableUVCControl()`: **a sketch without a UVC lamp does not link it.** Smart control
+adds about 2.5 KB of flash on AVR, the follower about 0.5 KB; RAM +31 B in every sketch.
 
 ---
 
@@ -400,7 +562,8 @@ over-hot (solar first) · the permit callback allows it (`setHeaterPermitCallbac
 e.g. a cheap-tariff input) · the pool is not above Max pool. `HEATER_FULL` also needs a valid pool
 reading. A 10-minute minimum ON and OFF time (`APAPUMP_HEATER_MIN_ON_SEC` / `_MIN_OFF_SEC`) protects the
 compressor — also after power-up, so the heater waits 10 min after a (re)boot; a pump alarm, a pump stop
-or running overheat protection (AUTO, collector above the safety temperature — since 1.3.2) always switch it
+or running overheat protection (AUTO, collector above the safety temperature — since 1.3.2) and active freeze
+protection (its 5 min on / 10 min rest cycles would short-cycle the compressor — since 1.4.0) always switch it
 off at once. When normal solar heating takes over, a running heat pump finishes its minimum ON time. The heater never asks for extra
 pump runs — it heats during your filtration schedule. When the heater was already off, the pump stops
 without the after-run. `FORCE_OFF` and a pump alarm also stop the pump without the after-run (since
@@ -416,8 +579,9 @@ In `HEATER_FULL` set the heat pump's own thermostat to its maximum — otherwise
 ## Saved settings
 
 The library saves only what an owner or installer changes, so it survives a reboot:
-solar mode, Max pool, AUX/heater mode, heater target, pressure monitoring ON/OFF (plus, as before, the
-daily target, minimum run time and clean-filter pressure). **Constants** — start/stop/cool deltas, safety
+solar mode, Max pool, AUX/heater mode, heater target, pressure monitoring ON/OFF, UVC ON/OFF (plus, as
+before, the daily target, minimum run time and clean-filter pressure). The UVC lamp counters (hours, starts,
+learned lamp current) live in their own EEPROM block. **Constants** — start/stop/cool deltas, safety
 temperature, day gate hours, drive model, timings — are **not** saved: pass them in `setup()` every boot.
 
 `enableSolar()` / `enableAux()` give **first-boot defaults** only; once saved values exist they win. A saved
@@ -617,6 +781,7 @@ Readings below **0.5 A** (`APAPUMP_CURRENT_MIN_A`) are ignored: they are not a m
 - Nothing is learned while an alarm is active, so an overload never raises its own threshold.
 - After replacing or servicing the pump, call `resetCurrentBaseline()` so the new motor's current is learned.
 - A very small pump (under ~0.5 A): lower the floor with `build_flags = -DAPAPUMP_CURRENT_MIN_A=0.3f`.
+- A UVC lamp on the same sensor: the check pauses 30 s after every lamp switch and the learned lamp current is subtracted — see [UVC lamp control](#overcurrent-protection-with-a-lamp-on-the-same-sensor).
 
 ### Freeze protection
 
@@ -628,7 +793,7 @@ pump.enableFreezeProtection(
 ```
 
 When pool temperature drops below the threshold, the pump **cycles** to prevent pipes from freezing: runs for `APAPUMP_FREEZE_ON_SEC` (default 5 min), rests for `APAPUMP_FREEZE_OFF_SEC` (default 10 min), and repeats until a valid reading reaches threshold + `APAPUMP_FREEZE_HYST_C` (1.0 °C). Readings below 0 °C are valid (before 1.3.0 they were ignored, so protection was off exactly when freezing). An invalid reading (−127, −1.0, 85.0) never ends an active protection — if the sensor is lost while it
-is active, the cycles go on until a valid reading returns (fail-safe in frost). Both durations are overridable via `build_flags`. **Dry-run interlock:** if the pressure sensor is enabled, calibrated, and indicates no water in the pipes (pressure near zero), freeze protection is suppressed — forcing the pump without water would burn the motor.
+is active, the cycles go on until a valid reading returns (fail-safe in frost). Both durations are overridable via `build_flags`. A heat pump on the AUX relay stays off while freeze protection is active (1.4.0). **Dry-run interlock:** if the pressure sensor is enabled, calibrated, and indicates no water in the pipes (pressure near zero), freeze protection is suppressed — forcing the pump without water would burn the motor.
 
 ---
 
@@ -716,8 +881,9 @@ pump.setPumpStateCallback([](bool on) { adc.onPumpState(on); });
 | `examples/01_minimal/` | Basic | PCF or GPIO, manual override via Serial, all three constructor options |
 | `examples/02_scheduler/` | Intermediate | APALCDGUI timer schedule, UVC + AUX followers, alarm → active alert bridge |
 | `examples/03_solar_freeze/` | Advanced | Solar + valve, heat pump (HEATER_SIMPLE), freeze protection, pressure + current safety, filter status, pump stopped on alarm, APADOSE post-shock bridge |
-| `examples/04_hardware_test/` | Bench | Interactive relay/sensor test on the APA HMI board (LCD menu) — uses 93 % of an Uno's flash |
+| `examples/04_hardware_test/` | Bench | Interactive relay/sensor test on the APA HMI board (LCD menu) — uses 98 % of an Uno's flash |
 | `examples/05_solar_heater/` | Intermediate | Schedule + solar + heat pump in a few lines; first-boot defaults with `hasSavedSettings()` |
+| `examples/06_uvc_control/` | Intermediate | Smart UVC lamp: permit callback (schedule, shock), ON/OFF via Serial, lamp hours / starts / health |
 
 ---
 
@@ -727,18 +893,21 @@ Compiled with the `01_minimal` example. Zero errors, zero library warnings on al
 
 | Platform | Board | RAM used | RAM total | Flash used | Flash total |
 |----------|-------|----------|-----------|------------|-------------|
-| Arduino Mega 2560 | ATmega2560 | 577 B | 8 192 B (7.0%) | 13 420 B | 253 952 B (5.3%) |
-| Arduino Uno | ATmega328P | 577 B | 2 048 B (28.2%) | 12 658 B | 32 256 B (39.2%) |
-| ESP32 DevKit | ESP32 | 22 040 B | 327 680 B (6.7%) | 292 113 B | 1 310 720 B (22.3%) |
-| ESP8266 D1 Mini | ESP8266 | 28 868 B | 81 920 B (35.2%) | 275 539 B | 1 044 464 B (26.4%) |
-| STM32 Bluepill | STM32F103C8 | 2 644 B | 20 480 B (12.9%) | 27 096 B | 65 536 B (41.3%) |
+| Arduino Mega 2560 | ATmega2560 | 608 B | 8 192 B (7.4%) | 14 038 B | 253 952 B (5.5%) |
+| Arduino Uno | ATmega328P | 608 B | 2 048 B (29.7%) | 13 274 B | 32 256 B (41.2%) |
+| ESP32 DevKit | ESP32 | 22 088 B | 327 680 B (6.7%) | 299 349 B | 1 310 720 B (22.8%) |
+| ESP8266 D1 Mini | ESP8266 | 28 908 B | 81 920 B (35.3%) | 276 151 B | 1 044 464 B (26.4%) |
+| STM32 Bluepill | STM32F103C8 | 2 684 B | 20 480 B (13.1%) | 27 464 B | 65 536 B (41.9%) |
 
 All five examples build on all five platforms (1.3.0). Against 1.2.0: +13–16 B RAM, about +1.5 KB flash.
 1.3.1 (stop-sequence patch) was built on the Mega only: +0 B RAM, +32 B flash.
 1.3.2 (heater cut by overheat protection) was built on AVR (Mega, Uno) only: +0 B RAM, +10 B flash.
 1.3.3 (Max pool ends a running heating run) was built on AVR (Mega, Uno) only: +0 B RAM, +54 B flash.
+1.4.0 (UVC lamp control): all six examples build on all five platforms, zero warnings. Against 1.3.3: +31 B RAM
+(+8–40 B on 32-bit); flash about +0.5 KB without a lamp, +1.1 KB with the follower, +3.6 KB with smart control
+(AVR — the lamp code is linked only when a UVC mode is enabled). Example 04 uses 31 494 B (97.6 %) of an Uno's flash.
 
-> The Uno row uses 28.2% RAM — that is the library with all Phase 2 features **registered** in the example. A minimal sketch (no solar, no pressure, no freeze) sits below 20%. ESP32 and ESP8266 totals include the full Arduino framework regardless of use.
+> The Uno row uses 29.7% RAM — that is the library with all Phase 2 features **registered** in the example. A minimal sketch (no solar, no pressure, no freeze) sits below 20%. ESP32 and ESP8266 totals include the full Arduino framework regardless of use.
 
 ---
 
@@ -756,17 +925,30 @@ APAPUMP reserves **15 bytes** starting at `APAPUMP_EEPROM_ADDR` (default 520) �
 | 525 | 2 | Yesterday's runtime (minutes) | Midnight rollover (once per day) |
 | 527 | 2 | Minimum run time (seconds) | `setMinRunTime()` |
 | 529 | 2 | Clean pressure × 100 (bar; 0 = not learned) | automatic first learn, `learnCleanPressure()`, `setCleanPressure()` |
-| 531 | 1 | Settings: bit 0 pressure ON, bits 1–2 `SolarMode`, bits 3–4 `AuxMode` | `setPressureEnabled()`, `setSolarMode()`, `setAuxMode()` |
+| 531 | 1 | Settings: bit 0 pressure ON, bits 1–2 `SolarMode`, bits 3–4 `AuxMode`, bit 5 UVC OFF (1.4.0) | `setPressureEnabled()`, `setSolarMode()`, `setAuxMode()`, `setUVCEnabled()` |
 | 532 | 1 | Max pool (°C, 0 = no limit) | `setSolarMaxPool()` |
 | 533 | 1 | Heater target (°C) | `setHeaterTarget()` |
 | 534 | 1 | Checksum (byte sum of bytes 520–533) | — corruption guard |
+
+**UVC lamp block (1.4.0)** — 10 bytes at `APAPUMP_UVC_EEPROM_ADDR` (default `APAPUMP_EEPROM_ADDR + 15` = 535), with
+its own magic, so adding it did not reset the saved settings. Written only after `enableUVC()` /
+`enableUVCControl()`.
+
+| Address | Bytes | Field | Saved when |
+|---------|-------|-------|-----------|
+| 535 | 2 | Magic `0xA5C5` | — validity marker |
+| 537 | 1 | Block version | — mismatch resets the lamp counters |
+| 538 | 2 | Lamp hours | once per full lamp hour, `resetUVCLamp()` |
+| 540 | 2 | Lamp starts | every lamp start |
+| 542 | 2 | Learned lamp current step (mA, 0 = not learned) | after learning, `resetUVCLamp()` |
+| 544 | 1 | Checksum (byte sum of bytes 535–543) | — corruption guard |
 
 ### Write protection and EEPROM lifespan
 
 `_saveEEPROM()` writes the full 15-byte struct, but a physical write only occurs when a byte has actually changed:
 
 - **AVR (Uno/Mega):** `EEPROM.put()` calls `EEPROM.update()` per byte — reads first, writes only if value differs.
-- **ESP32/ESP8266:** `EEPROM.put()` updates a RAM buffer; `EEPROM.commit()` compares the buffer to flash before writing — no flash write if content unchanged.
+- **ESP32/ESP8266:** `EEPROM.put()` updates a RAM buffer; `EEPROM.commit()` compares the buffer to flash before writing — no flash write if content unchanged. `pump.begin()` opens the EEPROM itself (600 bytes, since 1.4.0; before, the sketch had to call `EEPROM.begin()` or nothing was saved). Any other `EEPROM.begin(size)` in the same sketch must use 600 or more — a smaller size cuts off these settings.
 - **STM32:** EEPROM emulation with compare-before-write.
 
 **Practical write frequency** (worst case on a running system):
@@ -777,6 +959,8 @@ APAPUMP reserves **15 bytes** starting at `APAPUMP_EEPROM_ADDR` (default 520) �
 | Clean pressure (first learn, `learnCleanPressure()`) | After install / after each backwash | Negligible |
 | `setMinRunTime()` from `setup()` | 0 physical writes if value unchanged | None |
 | First boot / corruption recovery | Once | 1 cycle |
+| UVC lamp start (smart control: min OFF 10 min) | a few per day | ~1 800 a year — decades |
+| UVC lamp hour | 1 per lamp hour | 8 000 per lamp life |
 
 **Corruption recovery:** the checksum is verified on every `begin()`. If power fails mid-write and data is corrupted, the mismatch is detected on the next boot, factory defaults are loaded, and a clean struct is written.
 
@@ -802,8 +986,9 @@ All ranges across the APA library suite — free blocks shown explicitly:
 | 500–501 | 2 | used | APALCDGUI brightness |
 | 502–508 | 7 | used | APALCDGUI timer slots (default 3 slots) |
 | 509–519 | 11 | **free** | — gap before APAPUMP ¹ |
-| **520–534** | **15** | **used** | **APAPUMP** (12 bytes before 1.3.0) |
-| 535–581 | 47 | **free** | — APAPUMP expansion reserve |
+| **520–534** | **15** | **used** | **APAPUMP** settings (12 bytes before 1.3.0) |
+| **535–544** | **10** | **used** | **APAPUMP** UVC lamp block (1.4.0) |
+| 545–581 | 37 | **free** | — APAPUMP expansion reserve |
 | 582–587 | 6 | used | APASENSE (pressure zero) |
 | 588– | — | **free** | — |
 

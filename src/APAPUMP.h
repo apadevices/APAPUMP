@@ -1,7 +1,8 @@
 // APAPUMP — Pool filtration pump controller for APA Devices pool automation
 //
-// Controls the main filtration pump and optional followers (UVC lamp, AUX device,
-// solar valve) via a PCF8574AT I2C relay expander or direct Arduino output pins.
+// Controls the main filtration pump and optional outputs (UVC lamp with smart control,
+// AUX device / heat pump, solar valve) via a PCF8574AT I2C relay expander or direct
+// Arduino output pins.
 // Designed to integrate with APADOSE (dosing) and APALCDGUI (HMI display).
 //
 // Minimal usage (APA HMI board v1.0 with PCF8574AT):
@@ -27,7 +28,7 @@
 #include <Wire.h>
 
 // ---- Version ----------------------------------------------------------------
-#define APAPUMP_VERSION "1.3.3"
+#define APAPUMP_VERSION "1.4.0"
 
 // ---- EEPROM base address (15 bytes: 520–534) --------------------------------
 // APA library address map — do not overlap these ranges:
@@ -41,14 +42,14 @@
 //   500–501  APALCDGUI brightness    2 bytes
 //   502–508  APALCDGUI timers        7 bytes  [default 3 slots; up to 13 B with MAX_TIMERS=6 → ends 514]
 //   509–519  free  (11 bytes min, 5 bytes min when MAX_TIMERS=6)
-//   520–534  APAPUMP                15 bytes  ← this library (12 bytes before 1.3.0)
-//   535–581  free  (APAPUMP expansion reserve)
+//   520–534  APAPUMP                15 bytes  ← this library: settings (12 bytes before 1.3.0)
+//   535–544  APAPUMP                10 bytes  ← UVC lamp block (1.4.0, APAPUMP_UVC_EEPROM_ADDR)
+//   545–581  free  (APAPUMP expansion reserve)
 //   582–587  APASENSE                6 bytes
 //   588–    free
 //
-// Override before #include if your project has a conflict:
-//   #define APAPUMP_EEPROM_ADDR  532
-//   #include <APAPUMP.h>
+// Override with build_flags (a #define in the sketch does not reach the library's .cpp):
+//   build_flags = -DAPAPUMP_EEPROM_ADDR=550     (the UVC block follows at +15)
 #ifndef APAPUMP_EEPROM_ADDR
 #define APAPUMP_EEPROM_ADDR 520
 #endif
@@ -118,6 +119,28 @@ constexpr float    APAPUMP_PRESSURE_ABS_MIN    = 0.1f; // min pressure (bar) of 
 #endif
 constexpr uint8_t  APAPUMP_HEATER_TARGET_MIN  = 15;    // setHeaterTarget() range (°C)
 constexpr uint8_t  APAPUMP_HEATER_TARGET_MAX  = 40;
+// UVC lamp control (enableUVCControl(), 1.4.0)
+#ifndef APAPUMP_UVC_MEASURE_SEC
+#define APAPUMP_UVC_MEASURE_SEC        10     // lamp current step measured this long after switch-on (strike + warm-up)
+#endif
+#ifndef APAPUMP_UVC_AVG_SEC
+#define APAPUMP_UVC_AVG_SEC            2      // before / after current windows are averaged over this time
+#endif
+#ifndef APAPUMP_UVC_AVG_MIN_N
+#define APAPUMP_UVC_AVG_MIN_N          5      // fewer readings in a window -> measurement skipped
+#endif
+#ifndef APAPUMP_UVC_LEARN_STARTS
+#define APAPUMP_UVC_LEARN_STARTS       3      // valid steps averaged into the learned lamp current (max 3)
+#endif
+#ifndef APAPUMP_UVC_MIN_STEP_A
+#define APAPUMP_UVC_MIN_STEP_A         0.08f  // smaller learned step (lamp below ~20 W) -> health stays UNKNOWN
+#endif
+#ifndef APAPUMP_UVC_FAIL_PCT
+#define APAPUMP_UVC_FAIL_PCT           50     // step below this % of the learned one -> UVC_HEALTH_NO_CURRENT
+#endif
+#ifndef APAPUMP_UVC_EEPROM_ADDR
+#define APAPUMP_UVC_EEPROM_ADDR        (APAPUMP_EEPROM_ADDR + 15)  // own 10-byte lamp block, right after the settings
+#endif
 
 // ---- Enums ------------------------------------------------------------------
 
@@ -149,6 +172,18 @@ enum SolarDrive   : uint8_t { SOLAR_WITH_SCHEDULE, SOLAR_WITH_CATCHUP };
  *  HEATER_SIMPLE: follower + solar first + heater rules; the heat pump regulates itself.
  *  HEATER_FULL: HEATER_SIMPLE + thermostat on the pool temperature (setHeaterTarget()). */
 enum AuxMode      : uint8_t { AUX_DISABLED, AUX_FOLLOWER, HEATER_SIMPLE, HEATER_FULL };
+
+/** Answer of the UVC permit callback (enableUVCControl(), 1.4.0).
+ *  UVC_ALLOW:    the lamp may run (it still waits for the start delay and the minimum OFF time).
+ *  UVC_DENY:     the lamp stops once its minimum ON time is over (e.g. a schedule slot ended).
+ *  UVC_DENY_NOW: the lamp goes off at once (e.g. a shock started). */
+enum UvcPermit    : uint8_t { UVC_ALLOW, UVC_DENY, UVC_DENY_NOW };
+
+/** UVC lamp health from the current step at each lamp switch-on (pump and lamp on one current sensor).
+ *  UNKNOWN:    not learned yet, no current sensor, or a lamp too small for the sensor (< APAPUMP_UVC_MIN_STEP_A).
+ *  OK:         the last step matched the learned lamp current.
+ *  NO_CURRENT: the last step was below APAPUMP_UVC_FAIL_PCT % of the learned one (lamp, ballast, fuse, cable). */
+enum UvcHealth    : uint8_t { UVC_HEALTH_UNKNOWN, UVC_HEALTH_OK, UVC_HEALTH_NO_CURRENT };
 
 /** Filter status: rise of the running pressure above the clean-filter pressure.
  *  UNKNOWN until a clean pressure and a pressure baseline exist (see getFilterStatus()). */
@@ -281,6 +316,30 @@ public:
     /** UVC sanitizer relay (PCF P1 or DIRECT pin b):
      *  ON preDelayS before pump starts, OFF postDelayS after pump stops. */
     void enableUVC(uint16_t preDelayS = 5, uint16_t postDelayS = 30);
+
+    // ---- UVC lamp control (1.4.0) -------------------------------------------
+
+    /** Smart UVC control instead of the enableUVC() follower (the last call wins): the lamp runs only
+     *  while the pump is RUNNING in AUTO with no pump alarm, startDelayS after the pump start, at least
+     *  minOnMin once on and at least minOffMin off before it starts again — never in still water.
+     *  The permit callback decides when the lamp is wanted. */
+    void enableUVCControl(uint16_t startDelayS = 60, uint8_t minOnMin = 30, uint8_t minOffMin = 10);
+
+    /** When the lamp is wanted (UVC_ALLOW / UVC_DENY / UVC_DENY_NOW). nullptr = always UVC_ALLOW. */
+    void setUVCPermitCallback(UvcPermit (*cb)());
+
+    /** UVC ON/OFF (saved; also applies to the enableUVC() follower). OFF switches the lamp off at
+     *  once and keeps it dark, e.g. while the UV unit is serviced. */
+    void setUVCEnabled(bool on);
+    bool isUVCEnabled() const;
+    bool isUVCOn() const;                      // lamp relay on
+
+    /** Lamp counters, saved in their own block at APAPUMP_UVC_EEPROM_ADDR. */
+    uint16_t  getUVCLampHours() const;         // whole lamp hours
+    uint16_t  getUVCStarts() const;            // lamp switch-ons
+    float     getUVCLampCurrent() const;       // learned lamp current step in A, -1.0f = not learned
+    UvcHealth getUVCHealth() const;            // from the current step (needs setCurrentCallback())
+    void      resetUVCLamp();                  // after a lamp change: hours, starts, learned current -> 0
 
     /** AUX device relay (PCF P2 or DIRECT pin c — heat pump, ozone, etc.):
      *  ON startDelayS after pump starts, OFF stopLeadS before pump stops (= after-run).
@@ -475,7 +534,7 @@ private:
     uint8_t _pcfAddr;     // PCF 7-bit I2C address (PCF mode only)
     uint8_t _pcfState;    // current PCF byte: HIGH bit = relay ON; 0x00 = all OFF
 
-    // ---- Packed flags (4 bytes) ---------------------------------------------
+    // ---- Packed flags (5 bytes) ---------------------------------------------
     struct {
         // byte 1
         uint8_t ready             : 1;  // true after begin()
@@ -511,6 +570,12 @@ private:
         uint8_t savedSettings       : 1;  // valid saved settings loaded at begin()
         uint8_t solarSensorFault    : 1;  // collector or pool reading invalid while solar is on
         uint8_t solarHeating        : 1;  // solarRunning because of heating (not cooling)
+        // byte 5 (1.4.0)
+        uint8_t uvcControl          : 1;  // enableUVCControl() (smart mode) instead of the follower
+        uint8_t uvcUserOff          : 1;  // saved setUVCEnabled(false)
+        uint8_t uvcMeasure          : 2;  // current-step measurement phase (0 idle, 1 before, 2 wait, 3 after)
+        uint8_t uvcHealth           : 2;  // UvcHealth
+        uint8_t uvcLearnN           : 2;  // valid steps learned so far (0..APAPUMP_UVC_LEARN_STARTS)
     } _flags;
 
     uint8_t  _relayBits;     // DIRECT mode: bit mask tracking relay states (bit 0–3 = pump/uvc/aux/valve)
@@ -598,6 +663,25 @@ private:
     uint32_t _auxChangeMs;            // last heater on/off change (min ON/OFF guard)
     uint32_t _valveChangeMs;          // last valve change (pressure settle)
 
+    // ---- UVC lamp control (1.4.0) -------------------------------------------
+    UvcPermit (*_uvcPermitCb)();      // nullptr = UVC_ALLOW
+    // Every lamp event goes through _uvcHook, set only by enableUVC() / enableUVCControl():
+    // a sketch without a UVC lamp links none of the lamp code (counters, EEPROM block, smart mode).
+    enum : uint8_t { UVC_EV_TICK, UVC_EV_BEGIN, UVC_EV_STOP, UVC_EV_MINUTES };
+    void     (*_uvcHook)(ApaPump*, uint8_t ev, uint32_t arg);
+    uint32_t _uvcChangeMs;            // last lamp switch (min ON/OFF, current settle, measure window)
+    uint16_t _uvcStartDelayS;         // smart mode: lamp on this long after the pump start
+    uint8_t  _uvcMinOnMin;
+    uint8_t  _uvcMinOffMin;
+    uint8_t  _uvcOnMin;               // lamp minutes not yet added to _uvcHours (< 60)
+    uint16_t _uvcHours;               // saved
+    uint16_t _uvcStarts;              // saved
+    uint16_t _uvcStepmA;              // learned lamp current step (mA, saved); 0 = not learned
+    uint16_t _uvcBeforemA;            // measure window: average before the switch-on
+    uint32_t _uvcMeasureMs;           // start of the current measure phase
+    float    _uvcAvgSum;              // running sum of the current measure window
+    uint8_t  _uvcAvgN;                // readings in the current measure window
+
     // ---- Flow switch (stub) -------------------------------------------------
     bool   (*_flowCb)();              // returns true when flow is confirmed
 
@@ -613,13 +697,26 @@ private:
         uint16_t yesterdayRuntimeMin;
         uint16_t minRunTimeSec;
         uint16_t cleanPressure100;     // bar × 100; 0 = not learned
-        uint8_t  settings;             // b0 pressure ON, b1-2 SolarMode, b3-4 AuxMode
+        uint8_t  settings;             // b0 pressure ON, b1-2 SolarMode, b3-4 AuxMode, b5 UVC OFF (1.4.0)
         uint8_t  solarMaxPoolC;        // 0 = no limit
         uint8_t  heaterTargetC;
         uint8_t  checksum;             // byte sum of preceding fields
     };
     static constexpr uint16_t EEPROM_MAGIC   = 0xA55A;
     static constexpr uint8_t  EEPROM_VERSION = 2;   // 2 = 1.3.0 (solar/heater/pressure settings)
+
+    // ---- UVC lamp block (10 bytes at APAPUMP_UVC_EEPROM_ADDR, own magic, 1.4.0) ---
+    // Separate from EepromData so adding it does not reset the saved settings.
+    struct __attribute__((packed)) UvcEepromData {
+        uint16_t magic;                // 0xA5C5
+        uint8_t  version;
+        uint16_t hours;
+        uint16_t starts;
+        uint16_t stepmA;               // learned lamp current step, 0 = not learned
+        uint8_t  checksum;             // byte sum of preceding fields
+    };
+    static constexpr uint16_t UVC_EEPROM_MAGIC   = 0xA5C5;
+    static constexpr uint8_t  UVC_EEPROM_VERSION = 1;
 
     // ---- Private methods ----------------------------------------------------
     void _writePcf();
@@ -645,4 +742,16 @@ private:
     void _fireStatus(const __FlashStringHelper* msg);
     void _loadEEPROM();
     void _saveEEPROM();
+    void _updateUVC(uint32_t now);             // smart mode: permit, timing, counters, current step
+    static void _uvcSmartHook(ApaPump* self, uint8_t ev, uint32_t arg);
+    static void _uvcFollowHook(ApaPump* self, uint8_t ev, uint32_t arg);
+    void _uvcCommonEvent(uint8_t ev, uint32_t arg);   // BEGIN (load the lamp block), MINUTES (hours)
+    bool _uvcFollower() const;                 // legacy enableUVC() follower active (not smart, not OFF)
+    void _uvcSwitch(bool on, uint32_t now);    // lamp relay + switch timestamp
+    void _uvcCountStart();                     // starts + 1, saved at once
+    void _uvcAddMinutes(uint16_t minutes);     // lamp hours, saved once per full hour
+    bool _uvcSample(uint32_t now);             // averaging window: sample; true when the window is full
+    void _uvcJudgeStep(int16_t stepmA);        // learn / check the lamp current step
+    void _loadUvcEEPROM();
+    void _saveUvcEEPROM();
 };

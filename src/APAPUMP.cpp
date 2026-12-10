@@ -57,6 +57,11 @@ ApaPump::ApaPump()
     _catchupStartHour  = 0;   _catchupEndHour      = 0;
     _heaterPermitCb    = nullptr; _heaterTargetC      = APAPUMP_HEATER_TARGET_DEFAULT;
     _auxChangeMs       = 0;   _valveChangeMs       = 0;
+    _uvcPermitCb       = nullptr; _uvcChangeMs        = 0;   _uvcHook      = nullptr;
+    _uvcStartDelayS    = 60;  _uvcMinOnMin         = 30;  _uvcMinOffMin = 10;
+    _uvcOnMin          = 0;   _uvcHours            = 0;   _uvcStarts    = 0;
+    _uvcStepmA         = 0;   _uvcBeforemA         = 0;   _uvcMeasureMs = 0;
+    _uvcAvgSum         = 0.0f; _uvcAvgN            = 0;
     _pressureUserOff   = false;
 }
 
@@ -110,6 +115,11 @@ ApaPump::ApaPump(RelayDriver mode, uint8_t a,
     _catchupStartHour  = 0;   _catchupEndHour      = 0;
     _heaterPermitCb    = nullptr; _heaterTargetC      = APAPUMP_HEATER_TARGET_DEFAULT;
     _auxChangeMs       = 0;   _valveChangeMs       = 0;
+    _uvcPermitCb       = nullptr; _uvcChangeMs        = 0;   _uvcHook      = nullptr;
+    _uvcStartDelayS    = 60;  _uvcMinOnMin         = 30;  _uvcMinOffMin = 10;
+    _uvcOnMin          = 0;   _uvcHours            = 0;   _uvcStarts    = 0;
+    _uvcStepmA         = 0;   _uvcBeforemA         = 0;   _uvcMeasureMs = 0;
+    _uvcAvgSum         = 0.0f; _uvcAvgN            = 0;
     _pressureUserOff   = false;
 }
 
@@ -174,7 +184,10 @@ bool ApaPump::_heaterMode() const {
 bool ApaPump::_heaterWanted(uint32_t now) const {
     // Both beat the min-ON guard: a pump alarm (no flow = no heating), and running overheat
     // protection (AUTO, collector above safetyTemp: it already pushes hot water into the pool) (1.3.2).
-    if (_flags.alarmActive || (_flags.solarSafetyActive && _manualMode == AUTO)) return false;
+    // Freeze protection (1.4.0) also beats it: its 5 min on / 10 min rest cycle would short-cycle
+    // the heat pump, and in frost the heat pump should not run on such short pump runs anyway.
+    if (_flags.alarmActive || _flags.freezeActive ||
+        (_flags.solarSafetyActive && _manualMode == AUTO)) return false;
 
     float pool  = _poolTempCb ? _poolTempCb() : -127.0f;
     bool  valid = _tempValid(pool);
@@ -240,7 +253,16 @@ void ApaPump::begin(bool (*scheduleCb)(), bool (*externalRequestCb)(), uint16_t 
         }
     }
 
+#if defined(ESP32) || defined(ESP8266)
+    // Nothing is saved on these boards until the EEPROM is opened. 600 bytes cover the whole APA
+    // address map; an EEPROM the sketch already opened large enough is left alone.
+    constexpr size_t settingsEnd = APAPUMP_EEPROM_ADDR + sizeof(EepromData);
+    constexpr size_t lampEnd     = APAPUMP_UVC_EEPROM_ADDR + sizeof(UvcEepromData);
+    constexpr size_t dataEnd     = settingsEnd > lampEnd ? settingsEnd : lampEnd;
+    if (EEPROM.length() < dataEnd) EEPROM.begin(dataEnd > 600 ? dataEnd : 600);
+#endif
     _loadEEPROM();
+    if (_uvcHook) _uvcHook(this, UVC_EV_BEGIN, 0);   // lamp block (enableUVC*() after begin() loads it there)
     uint32_t now    = millis();
     _lastMidnightMs = now;
     _lastReminderMs = now;
@@ -272,6 +294,7 @@ void ApaPump::update() {
 
     // ---- Advance follower state machine ------------------------------------
     _updateFollowers(now);
+    if (_uvcHook) _uvcHook(this, UVC_EV_TICK, now);
 
     // ---- Daily runtime counter ---------------------------------------------
     _updateDailyCounter(now);
@@ -343,7 +366,8 @@ void ApaPump::update() {
         (now - _valveChangeMs) >= (uint32_t)APAPUMP_VALVE_SETTLE_SEC * 1000UL &&
         (now - _lastEmaMs)     >= APAPUMP_CURRENT_SAMPLE_MS) {
         _lastEmaMs = now;
-        _updateCurrentEma();
+        if (_uvcChangeMs == 0 || now - _uvcChangeMs >= (uint32_t)APAPUMP_CURRENT_SETTLE_SEC * 1000UL)
+            _updateCurrentEma();                         // a lamp switch is not an overload (1.4.0)
         if (!_flags.alarmActive) _updatePressureEma();   // an overcurrent just raised -> skip
     }
 
@@ -568,10 +592,10 @@ void ApaPump::_startPumpSequence(uint32_t now) {
     _pumpState = STARTING;
     _uvcOnMs   = now;   // marks sequence start for UVC pre-delay tracking
 
-    if (_flags.uvcEnabled && _id[1] != 0xFF && _uvcPreDelayS > 0) {
+    if (_uvcFollower() && _uvcPreDelayS > 0) {
         _setRelay(1, true);   // UVC ON; pump fires after pre-delay in _updateFollowers
     } else {
-        if (_flags.uvcEnabled && _id[1] != 0xFF) _setRelay(1, true);
+        if (_uvcFollower()) _setRelay(1, true);
         _setRelay(0, true);
         _pumpStartMs = now;   // pump relay on — start timing from here
         _pumpState   = RUNNING;
@@ -582,6 +606,7 @@ void ApaPump::_startPumpSequence(uint32_t now) {
 void ApaPump::_stopPumpSequence(uint32_t now) {
     _pumpState  = STOPPING;
     _pumpStopMs = now;
+    if (_uvcHook) _uvcHook(this, UVC_EV_STOP, now);
 
     // AUX off at start of STOPPING sequence
     bool auxWasOn = _flags.auxRunning;
@@ -597,7 +622,7 @@ void ApaPump::_stopPumpSequence(uint32_t now) {
         _pumpStopMs = now;   // reset: now tracks pump-off time for UVC post-delay
         if (_stateChangeCb) _stateChangeCb(false);
 
-        if (!_flags.uvcEnabled || _uvcPostDelayS == 0) {
+        if (!_uvcFollower() || _uvcPostDelayS == 0) {
             if (_flags.uvcEnabled && _id[1] != 0xFF) _setRelay(1, false);
             _pumpState = IDLE;
         }
@@ -644,7 +669,7 @@ void ApaPump::_updateFollowers(uint32_t now) {
                 }
             } else {
                 // Phase B — pump off, waiting for UVC post-delay
-                bool uvcDone = !_flags.uvcEnabled || _id[1] == 0xFF ||
+                bool uvcDone = !_uvcFollower() ||
                                (now - _pumpStopMs >= (uint32_t)_uvcPostDelayS * 1000UL);
                 if (uvcDone) {
                     if (_flags.uvcEnabled && _id[1] != 0xFF) _setRelay(1, false);
@@ -670,6 +695,7 @@ void ApaPump::_updateDailyCounter(uint32_t now) {
         uint32_t elapsed = now - _lastAccumMs;
         if (elapsed >= 60000UL) {
             _dailyRuntimeMin += (uint16_t)(elapsed / 60000UL);
+            if (_uvcHook && isUVCOn()) _uvcHook(this, UVC_EV_MINUTES, elapsed / 60000UL);
             _lastAccumMs      = now - (elapsed % 60000UL);
         }
     } else {
@@ -725,6 +751,9 @@ void ApaPump::_updateCurrentEma() {
     if (!_flags.currentEnabled || !_currentCb) return;
 
     float measured = _currentCb();
+    // A UVC lamp on the same current sensor: compare and learn the pump alone, so the
+    // baseline does not jump with the lamp (only once the lamp current is learned).
+    if (measured > 0.0f && _uvcStepmA && isUVCOn()) measured -= _uvcStepmA / 1000.0f;
     // Also rejects -1.0f (sensor not ready). Below the floor there is no motor on the
     // sensor: noise would become the baseline and its spikes would read as overcurrent.
     if (measured < APAPUMP_CURRENT_MIN_A) return;
@@ -902,6 +931,242 @@ void ApaPump::enableUVC(uint16_t preDelayS, uint16_t postDelayS) {
     _uvcPreDelayS  = preDelayS;
     _uvcPostDelayS = postDelayS;
     _flags.uvcEnabled = 1;
+    _flags.uvcControl = 0;   // follower (the last of enableUVC() / enableUVCControl() wins)
+    _flags.uvcMeasure = 0;   // follower: bit 0 = lamp state at the last update (start counting)
+    if (!_uvcHook && _flags.ready) _loadUvcEEPROM();
+    _uvcHook          = &ApaPump::_uvcFollowHook;
+}
+
+// ============================================================================
+// UVC lamp control (1.4.0)
+// Smart control (enableUVCControl()), saved ON/OFF, lamp hours / starts, lamp failure check.
+// See README "UVC lamp control".
+// ============================================================================
+
+static_assert(APAPUMP_UVC_LEARN_STARTS >= 1 && APAPUMP_UVC_LEARN_STARTS <= 3,
+              "APAPUMP_UVC_LEARN_STARTS must fit the 2-bit learn counter (1..3)");
+
+void ApaPump::enableUVCControl(uint16_t startDelayS, uint8_t minOnMin, uint8_t minOffMin) {
+    if (_id[1] == 0xFF) return;
+    _uvcStartDelayS = startDelayS;
+    _uvcMinOnMin    = minOnMin;
+    _uvcMinOffMin   = minOffMin;
+    _flags.uvcEnabled = 1;
+    _flags.uvcControl = 1;
+    _flags.uvcMeasure = 0;
+    if (!_uvcHook && _flags.ready) _loadUvcEEPROM();
+    _uvcHook          = &ApaPump::_uvcSmartHook;
+}
+
+// The lamp code is reached only through these hooks (see _uvcHook): ~2.5 KB that a sketch
+// without a UVC lamp does not carry -- keeps the library small enough for an Uno.
+void ApaPump::_uvcSmartHook(ApaPump* self, uint8_t ev, uint32_t arg) {
+    if      (ev == UVC_EV_TICK) self->_updateUVC(arg);
+    else if (ev == UVC_EV_STOP) {   // off at the very start of a stop: never in still water
+        if (self->_isRelayOn(1)) self->_uvcSwitch(false, arg);
+        self->_flags.uvcMeasure = 0;
+    }
+    else self->_uvcCommonEvent(ev, arg);
+}
+
+void ApaPump::_uvcFollowHook(ApaPump* self, uint8_t ev, uint32_t arg) {
+    if (ev == UVC_EV_TICK) {        // the follower switches the relay itself: count the starts here
+        bool on = self->_isRelayOn(1);
+        if (on && !(self->_flags.uvcMeasure & 1)) self->_uvcCountStart();
+        self->_flags.uvcMeasure = on;
+    }
+    else if (ev != UVC_EV_STOP) self->_uvcCommonEvent(ev, arg);
+}
+
+void ApaPump::_uvcCommonEvent(uint8_t ev, uint32_t arg) {
+    if      (ev == UVC_EV_BEGIN)   _loadUvcEEPROM();
+    else if (ev == UVC_EV_MINUTES) _uvcAddMinutes((uint16_t)arg);
+}
+
+void ApaPump::setUVCPermitCallback(UvcPermit (*cb)()) { _uvcPermitCb = cb; }
+
+// OFF switches the lamp off at once (follower or smart mode) and keeps it dark.
+void ApaPump::setUVCEnabled(bool on) {
+    _flags.uvcUserOff = on ? 0 : 1;
+    if (!on && _flags.uvcEnabled && _id[1] != 0xFF && _isRelayOn(1)) _uvcSwitch(false, millis());
+    // Follower switched ON during a run: lamp on now, not only at the next pump start
+    // (smart control decides itself on the next update()).
+    if (on && _uvcFollower() && _pumpState == RUNNING && !_isRelayOn(1)) _setRelay(1, true);
+    if (_flags.ready) _saveEEPROM();
+}
+
+bool      ApaPump::isUVCEnabled() const      { return !_flags.uvcUserOff; }
+bool      ApaPump::isUVCOn() const           { return _flags.uvcEnabled && _id[1] != 0xFF && _isRelayOn(1); }
+uint16_t  ApaPump::getUVCLampHours() const   { return _uvcHours; }
+uint16_t  ApaPump::getUVCStarts() const      { return _uvcStarts; }
+float     ApaPump::getUVCLampCurrent() const { return _uvcStepmA ? _uvcStepmA / 1000.0f : -1.0f; }
+UvcHealth ApaPump::getUVCHealth() const      { return (UvcHealth)_flags.uvcHealth; }
+
+void ApaPump::resetUVCLamp() {
+    _uvcOnMin = 0; _uvcHours = 0; _uvcStarts = 0; _uvcStepmA = 0;
+    _flags.uvcLearnN  = 0;
+    if (_flags.uvcControl) _flags.uvcMeasure = 0;   // a running measurement belongs to the old lamp
+    _flags.uvcHealth = UVC_HEALTH_UNKNOWN;
+    if (_flags.ready) _saveUvcEEPROM();
+}
+
+// Smart mode. The lamp needs flowing water and nobody at the equipment: pump RUNNING, AUTO,
+// no pump alarm, UVC not switched OFF. Within that the permit callback decides; UVC_DENY waits
+// for the minimum ON time, everything else switches off at once. Fewer starts = longer lamp life.
+//
+// Lamp failure check (needs setCurrentCallback(); pump and lamp on one current sensor): the
+// current is averaged APAPUMP_UVC_AVG_SEC just before the switch-on (phase 1, lamp still off)
+// and again from APAPUMP_UVC_MEASURE_SEC after it (phase 2 wait, phase 3 average). One RMS value
+// is too noisy for a 0.1-0.2 A lamp step (32 samples, ~30 mA per ADC step, random 50 Hz phase).
+void ApaPump::_updateUVC(uint32_t now) {
+    if (!_flags.uvcEnabled || !_flags.uvcControl || _id[1] == 0xFF) return;
+
+    bool     canRun = _pumpState == RUNNING && _manualMode == AUTO &&
+                      !_flags.alarmActive && !_flags.uvcUserOff;
+    UvcPermit permit = (canRun && _uvcPermitCb) ? _uvcPermitCb() : UVC_ALLOW;
+    uint32_t since   = now - _uvcChangeMs;
+    bool     lampOn  = _isRelayOn(1);
+
+    if (lampOn) {
+        bool minOnDone = since >= (uint32_t)_uvcMinOnMin * 60000UL;
+        if (!canRun || permit == UVC_DENY_NOW || (permit == UVC_DENY && minOnDone)) {
+            _uvcSwitch(false, now);
+            _flags.uvcMeasure = 0;
+            return;
+        }
+        if (_flags.uvcMeasure < 2) return;
+        // Another relay switching inside the windows would falsify the step -> no verdict.
+        uint32_t window = since + (uint32_t)APAPUMP_UVC_AVG_SEC * 1000UL;
+        if (now - _auxChangeMs <= window || now - _valveChangeMs <= window) { _flags.uvcMeasure = 0; return; }
+        if (_flags.uvcMeasure == 2) {
+            if (now - _uvcMeasureMs >= (uint32_t)APAPUMP_UVC_MEASURE_SEC * 1000UL) {
+                _flags.uvcMeasure = 3; _uvcMeasureMs = now; _uvcAvgSum = 0.0f; _uvcAvgN = 0;
+            }
+        } else if (_uvcSample(now)) {
+            if (_uvcAvgN >= APAPUMP_UVC_AVG_MIN_N)
+                _uvcJudgeStep((int16_t)(_uvcAvgSum / _uvcAvgN * 1000.0f) - (int16_t)_uvcBeforemA);
+            _flags.uvcMeasure = 0;
+        }
+        return;
+    }
+
+    bool wantOn = canRun && permit == UVC_ALLOW &&
+                  now - _pumpStartMs >= (uint32_t)_uvcStartDelayS * 1000UL &&
+                  (_uvcChangeMs == 0 || since >= (uint32_t)_uvcMinOffMin * 60000UL);
+    if (!wantOn) { _flags.uvcMeasure = 0; return; }
+
+    if (!_flags.currentEnabled || !_currentCb) { _uvcSwitch(true, now); return; }   // nothing to measure
+    if (_flags.uvcMeasure != 1) {   // phase 1: average the current before the switch-on
+        _flags.uvcMeasure = 1; _uvcMeasureMs = now; _uvcAvgSum = 0.0f; _uvcAvgN = 0;
+        return;
+    }
+    if (!_uvcSample(now)) return;
+    bool ok = _uvcAvgN >= APAPUMP_UVC_AVG_MIN_N;
+    if (ok) _uvcBeforemA = (uint16_t)(_uvcAvgSum / _uvcAvgN * 1000.0f);
+    _uvcSwitch(true, now);
+    _flags.uvcMeasure = ok ? 2 : 0;   // too few readings -> no verdict this time
+    _uvcMeasureMs = now;
+}
+
+// One reading every 50 ms (a cached RMS value changes slower than update() runs).
+bool ApaPump::_uvcSample(uint32_t now) {
+    uint32_t elapsed = now - _uvcMeasureMs;
+    if (elapsed >= (uint32_t)APAPUMP_UVC_AVG_SEC * 1000UL) return true;
+    if (elapsed >= (uint32_t)_uvcAvgN * 50UL && _uvcAvgN < 255) {
+        float i = _currentCb();
+        if (i >= 0.0f) { _uvcAvgSum += i; _uvcAvgN++; }   // -1.0f (not ready): retried next update()
+    }
+    return false;
+}
+
+// Learn the lamp's current step over the first APAPUMP_UVC_LEARN_STARTS measurements (a working
+// lamp is assumed -- call resetUVCLamp() after a lamp change), then compare every new step.
+void ApaPump::_uvcJudgeStep(int16_t stepmA) {
+    if (stepmA < 0) stepmA = 0;
+    if (_flags.uvcLearnN < APAPUMP_UVC_LEARN_STARTS) {
+        uint8_t n  = _flags.uvcLearnN;
+        _uvcStepmA = (uint16_t)(((uint32_t)_uvcStepmA * n + stepmA) / (n + 1));
+        _flags.uvcLearnN = n + 1;
+        if (_flags.uvcLearnN < APAPUMP_UVC_LEARN_STARTS) return;
+        if (_uvcStepmA == 0) _uvcStepmA = 1;   // learned (a lamp too small to see) -- not "never learned"
+        _saveUvcEEPROM();
+        _fireStatus(F("UVC lamp current learned"));
+    }
+    UvcHealth h;
+    if (_uvcStepmA < (uint16_t)(APAPUMP_UVC_MIN_STEP_A * 1000.0f)) h = UVC_HEALTH_UNKNOWN;
+    else if ((uint32_t)stepmA * 100UL < (uint32_t)_uvcStepmA * APAPUMP_UVC_FAIL_PCT) h = UVC_HEALTH_NO_CURRENT;
+    else h = UVC_HEALTH_OK;
+    if (h == _flags.uvcHealth) return;
+    _flags.uvcHealth = h;
+    if      (h == UVC_HEALTH_NO_CURRENT) _fireStatus(F("UVC lamp: no current (lamp/ballast/fuse)"));
+    else if (h == UVC_HEALTH_OK)         _fireStatus(F("UVC lamp current OK"));
+}
+
+bool ApaPump::_uvcFollower() const {
+    return _flags.uvcEnabled && !_flags.uvcControl && !_flags.uvcUserOff && _id[1] != 0xFF;
+}
+
+// 0 in _uvcChangeMs means "never switched since boot" (no minimum OFF wait for the first start).
+void ApaPump::_uvcSwitch(bool on, uint32_t now) {
+    _setRelay(1, on);
+    _uvcChangeMs = now ? now : 1;
+    if (on) _uvcCountStart();
+    _fireStatus(on ? F("UVC lamp on") : F("UVC lamp off"));
+}
+
+void ApaPump::_uvcCountStart() {
+    if (_uvcStarts < 0xFFFF) _uvcStarts++;
+    _saveUvcEEPROM();   // ~a few starts a day: negligible EEPROM wear, exact count after a power cut
+}
+
+// Lamp minutes come from the pump runtime counter (the lamp only burns while the pump runs).
+// Saved once per full hour: a power cut loses less than one hour.
+void ApaPump::_uvcAddMinutes(uint16_t minutes) {
+    uint16_t m = _uvcOnMin + minutes;
+    if (m < 60) { _uvcOnMin = (uint8_t)m; return; }
+    uint16_t h = m / 60;
+    _uvcHours  = (_uvcHours > 0xFFFF - h) ? 0xFFFF : _uvcHours + h;
+    _uvcOnMin  = (uint8_t)(m % 60);
+    _saveUvcEEPROM();
+}
+
+// Own block with its own magic: adding it in 1.4.0 does not reset the saved settings.
+void ApaPump::_loadUvcEEPROM() {
+    static_assert(APAPUMP_UVC_EEPROM_ADDR >= APAPUMP_EEPROM_ADDR + sizeof(EepromData) ||
+                  APAPUMP_UVC_EEPROM_ADDR + sizeof(UvcEepromData) <= APAPUMP_EEPROM_ADDR,
+                  "APAPUMP_UVC_EEPROM_ADDR overlaps the settings block");
+    UvcEepromData d;
+    EEPROM.get(APAPUMP_UVC_EEPROM_ADDR, d);
+    uint8_t cs = 0;
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(&d);
+    for (uint8_t i = 0; i < sizeof(d) - 1; i++) cs += p[i];
+    if (d.magic != UVC_EEPROM_MAGIC || d.version != UVC_EEPROM_VERSION || cs != d.checksum) {
+        _saveUvcEEPROM();   // new lamp block: counters 0, nothing learned
+        return;
+    }
+    _uvcHours  = d.hours;
+    _uvcStarts = d.starts;
+    _uvcStepmA = d.stepmA;
+    _flags.uvcLearnN = _uvcStepmA ? APAPUMP_UVC_LEARN_STARTS : 0;
+}
+
+void ApaPump::_saveUvcEEPROM() {
+    UvcEepromData d;
+    d.magic   = UVC_EEPROM_MAGIC;
+    d.version = UVC_EEPROM_VERSION;
+    d.hours   = _uvcHours;
+    d.starts  = _uvcStarts;
+    // Only a complete value: the block is also saved at every lamp start, and after a reset
+    // anything above 0 counts as learned.
+    d.stepmA  = (_flags.uvcLearnN >= APAPUMP_UVC_LEARN_STARTS) ? _uvcStepmA : 0;
+    uint8_t cs = 0;
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(&d);
+    for (uint8_t i = 0; i < sizeof(d) - 1; i++) cs += p[i];
+    d.checksum = cs;
+    EEPROM.put(APAPUMP_UVC_EEPROM_ADDR, d);
+#if defined(ESP32) || defined(ESP8266)
+    EEPROM.commit();
+#endif
 }
 
 void ApaPump::enableAux(uint16_t startDelayS, uint16_t stopLeadS) {
@@ -1077,6 +1342,7 @@ void ApaPump::_loadEEPROM() {
     _flags.solarMode     = (d.settings >> 1) & 0x03;
     if (_flags.solarMode > SOLAR_VALVE) _flags.solarMode = SOLAR_OFF;
     _flags.auxMode       = (d.settings >> 3) & 0x03;
+    _flags.uvcUserOff    = (d.settings >> 5) & 0x01;
     // A saved mode never switches on a relay this sketch did not register: only when
     // enableAux() already ran (enableAux() / setAuxMode() after begin() decide themselves).
     if (_flags.auxEnabled) _flags.auxEnabled = (_flags.auxMode != AUX_DISABLED);
@@ -1093,7 +1359,8 @@ void ApaPump::_saveEEPROM() {
     d.yesterdayRuntimeMin = _yesterdayRuntimeMin;
     d.minRunTimeSec       = _minRunTimeSec;
     d.cleanPressure100    = (uint16_t)(_cleanPressure * 100.0f);
-    d.settings            = (_pressureUserOff ? 0 : 0x01) | (_flags.solarMode << 1) | (_flags.auxMode << 3);
+    d.settings            = (_pressureUserOff ? 0 : 0x01) | (_flags.solarMode << 1) | (_flags.auxMode << 3) |
+                            (_flags.uvcUserOff << 5);
     d.solarMaxPoolC       = (uint8_t)_solarMaxPoolTemp;
     d.heaterTargetC       = _heaterTargetC;
 

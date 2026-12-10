@@ -1,4 +1,4 @@
-# APAPUMP API Reference — v1.3.3
+# APAPUMP API Reference — v1.4.0
 
 ## Quick-start examples
 
@@ -38,14 +38,14 @@ Call these in order — some are optional:
 | 2 | `adc.begin()` | If using APASENSE — must precede `pump.begin()` |
 | 3 | `pump.setActiveLow()` | DIRECT mode only, active-low modules |
 | 4 | `pump.begin(scheduleCb, externalRequestCb, dailyTargetCb)` | Always |
-| 5 | `pump.setPoolTempCallback()`, `enableUVC()`, `enableAux()`, `enableSolar()`, `setSolarDayNight()` | Optional |
+| 5 | `pump.setPoolTempCallback()`, `enableUVCControl()` + `setUVCPermitCallback()` (or `enableUVC()`), `enableAux()`, `enableSolar()`, `setSolarDayNight()` | Optional |
 | 6 | `pump.enablePressure()`, `setCurrentCallback()` | Optional |
 | 7 | `pump.enableFreezeProtection()`, `setPressurePeakAlarm()` | Optional |
 | 8 | `pump.setMidnightCallback()` | Optional — enables RTC midnight reset |
 | 9 | `pump.setDailyTarget()`, `setCatchupWindow()` | Optional |
 | 10 | `if (!pump.hasSavedSettings()) { … }` — your first-boot defaults (`setSolarMode()`, `setAuxMode()` …) | Optional |
 
-Saved settings (solar mode, Max pool, AUX mode, heater target, pressure ON/OFF) are loaded by `begin()`;
+Saved settings (solar mode, Max pool, AUX mode, heater target, pressure ON/OFF, UVC ON/OFF) are loaded by `begin()`;
 `enableSolar()` / `enableAux()` give first-boot defaults only. See [Saved settings](#saved-settings).
 
 ---
@@ -336,13 +336,77 @@ Minimum time the pump must run before it can stop (default `APAPUMP_MIN_RUN_SEC`
 
 ## Followers
 
-### `enableUVC()`
+### `enableUVC()` — follower
 
 ```cpp
 void enableUVC(uint16_t preDelayS = 5, uint16_t postDelayS = 30);
 ```
 
-Enable UVC sanitizer relay (PCF P1 / DIRECT pin b). UVC turns ON `preDelayS` seconds before pump; turns OFF `postDelayS` seconds after pump stops. No-op if uvc pin is `0xFF`.
+Enable the UVC relay (PCF P1 / DIRECT pin b) as a **follower**: ON `preDelayS` seconds before the pump, OFF `postDelayS` seconds after it stops. No-op if the uvc pin is `0xFF`. The defaults keep the lamp in **still water** before and after the pump — `enableUVC(0, 0)` switches it exactly with the pump; `enableUVCControl()` is recommended. The last of `enableUVC()` / `enableUVCControl()` wins. Lamp hours and starts are counted; there is no failure check in this mode.
+
+---
+
+### `enableUVCControl()` — smart UVC control (1.4.0)
+
+```cpp
+void enableUVCControl(uint16_t startDelayS = 60, uint8_t minOnMin = 30, uint8_t minOffMin = 10);
+```
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `startDelayS` | 60 | Lamp on this long after the pump start (water flows) |
+| `minOnMin` | 30 | Once on, `UVC_DENY` waits this long before switching off |
+| `minOffMin` | 10 | Rest before the next start (not for the first start after a boot) |
+
+The lamp runs **only** while the pump is `RUNNING` in `AUTO`, with no latched pump alarm and UVC enabled — off at once otherwise (also in `FORCE_ON`: a service run). Within that the permit callback decides. Counts hours/starts and, with `setCurrentCallback()`, checks the lamp current at each switch-on. The smart lamp code is linked only when this method is used. No-op if the uvc pin is `0xFF`.
+
+```cpp
+UvcPermit uvcPermit() {
+    if (dose.isShockActive()) return UVC_DENY_NOW;
+    return scheduleOn() ? UVC_ALLOW : UVC_DENY;
+}
+pump.setCurrentCallback([]() { return adc.getCurrent(); });   // pump + lamp on one sensor
+pump.enableUVCControl(60, 30, 10);
+pump.setUVCPermitCallback(uvcPermit);
+pump.begin(scheduleOn);
+if (!pump.hasSavedSettings()) pump.setUVCEnabled(false);       // first boot: no lamp yet
+```
+
+---
+
+### `setUVCPermitCallback()`
+
+```cpp
+void setUVCPermitCallback(UvcPermit (*cb)());   // nullptr = always UVC_ALLOW
+```
+
+`UVC_ALLOW` = may run (start delay and minimum OFF still apply) · `UVC_DENY` = stop after the minimum ON time · `UVC_DENY_NOW` = stop at once. Called on every `update()` while the lamp could run — keep it fast (cached values). Smart control only.
+
+---
+
+### `setUVCEnabled()` / `isUVCEnabled()` / `isUVCOn()`
+
+```cpp
+void setUVCEnabled(bool on);   // saved (settings bit 5, inverted); default ON
+bool isUVCEnabled() const;
+bool isUVCOn() const;          // lamp relay on
+```
+
+OFF switches the lamp off at once and keeps it dark (servicing, no lamp fitted) — follower and smart mode. Saved after `begin()`; a 1.3.x block reads as ON.
+
+---
+
+### Lamp counters and health
+
+```cpp
+uint16_t  getUVCLampHours() const;     // whole lamp hours (saved once per full hour)
+uint16_t  getUVCStarts() const;        // lamp switch-ons (saved at each start)
+float     getUVCLampCurrent() const;   // learned lamp current step (A), -1.0f = not learned
+UvcHealth getUVCHealth() const;        // UVC_HEALTH_UNKNOWN / _OK / _NO_CURRENT
+void      resetUVCLamp();              // after a lamp change: hours, starts, learned current -> 0
+```
+
+**Failure check** (smart control + `setCurrentCallback()`, pump and lamp on one sensor): current averaged `APAPUMP_UVC_AVG_SEC` (2 s) before the switch-on and again from `APAPUMP_UVC_MEASURE_SEC` (10 s) after it; step = after − before. The first `APAPUMP_UVC_LEARN_STARTS` (3) steps are learned (a working lamp is assumed), then a step below `APAPUMP_UVC_FAIL_PCT` (50 %) of the learned one → `UVC_HEALTH_NO_CURRENT`. A learned step below `APAPUMP_UVC_MIN_STEP_A` (0.08 A, ~20 W lamp) → stays `UNKNOWN`. No verdict with fewer than `APAPUMP_UVC_AVG_MIN_N` (5) readings in a window or when another relay switched. No alarm — the sketch decides. Ageing (less UV-C at the same current) is not detected: use the hours. The overcurrent check pauses 30 s after every lamp switch, and the learned lamp current is subtracted from the pump current while the lamp is on. See README, "UVC lamp control".
 
 ---
 
@@ -400,7 +464,8 @@ void setHeaterPermitCallback(bool (*cb)());   // nullptr = always allowed (defau
 bool isHeaterOn() const;                      // AUX relay on in a heater mode
 ```
 
-The permit callback can carry a cheap-tariff input. Heater modes only.
+The permit callback can carry a cheap-tariff input. Heater modes only. The heater is also off while freeze
+protection is active (since 1.4.0 — its short cycles would short-cycle the compressor).
 
 ---
 
@@ -552,6 +617,8 @@ Register a current reading callback (e.g. `[]() { return adc.getCurrent(); }`). 
 | During an alarm | Baseline frozen — an overload never raises its own threshold |
 
 **External contactor:** when the board relay only switches a contactor in the electrical box, the sensor sees just the coil current (< 0.5 A), so overcurrent protection stays silent — no false alarms, nothing to configure. The pump is then protected by pressure monitoring. See README, "Overcurrent protection".
+
+**UVC lamp on the same sensor (smart control):** the check pauses 30 s after every lamp switch; the learned lamp current is subtracted while the lamp is on. The same callback feeds the lamp failure check.
 
 ---
 
@@ -751,6 +818,8 @@ Enable freeze protection at Priority 4. When `tempCb()` returns a value below `t
 
 **Dry-run interlock:** if `enablePressure()` is active, pressure is calibrated, and the EMA baseline confirms no water in the pipes, freeze protection is suppressed — forcing the pump on dry would damage the motor.
 
+A heat pump on the AUX relay (heater modes) stays off while freeze protection is active (1.4.0).
+
 ---
 
 ### `isFreezeActive()`
@@ -825,6 +894,15 @@ enum AuxMode    : uint8_t { AUX_DISABLED, AUX_FOLLOWER, HEATER_SIMPLE, HEATER_FU
 
 See `setSolarMode()`, `setSolarDrive()`, `setAuxMode()`.
 
+### `UvcPermit` / `UvcHealth` (1.4.0)
+
+```cpp
+enum UvcPermit : uint8_t { UVC_ALLOW, UVC_DENY, UVC_DENY_NOW };
+enum UvcHealth : uint8_t { UVC_HEALTH_UNKNOWN, UVC_HEALTH_OK, UVC_HEALTH_NO_CURRENT };
+```
+
+See `setUVCPermitCallback()` and "Lamp counters and health".
+
 ### `FilterStatus`
 
 ```cpp
@@ -857,7 +935,8 @@ All non-NONE alarms are latching — call `acknowledgeAlarm()` to clear.
 ## Saved settings
 
 The library saves only owner/installer settings: solar mode, Max pool, AUX mode, heater target, pressure
-ON/OFF (plus daily target, minimum run time, clean pressure as before). Constants — deltas, safety
+ON/OFF, UVC ON/OFF (plus daily target, minimum run time, clean pressure as before). Lamp hours, starts and the
+learned lamp current are kept in their own UVC lamp block. Constants — deltas, safety
 temperature, day-gate hours, drive model, timings — are not saved; pass them in `setup()` every boot.
 Saved setters write the EEPROM only after `begin()`. A saved mode never activates hardware by itself:
 solar needs `enableSolar()`, the AUX relay `enableAux()` or `setAuxMode()`, in every boot.
@@ -874,7 +953,7 @@ Use it for your own first-boot defaults: `if (!pump.hasSavedSettings()) pump.set
 
 | Constant | Value | Description |
 |----------|-------|-------------|
-| `APAPUMP_VERSION` | `"1.3.3"` | Library version string |
+| `APAPUMP_VERSION` | `"1.4.0"` | Library version string |
 | `APAPUMP_MIN_OFF_SEC` | 60 | Minimum pause after pump stops (non-manual) |
 | `APAPUMP_MIN_RUN_SEC` | 300 | Default minimum run time before stopping |
 | `APAPUMP_VALVE_PULSE_MS` | 500 | Default pulse width for `VALVE_PULSE` mode |
@@ -906,6 +985,13 @@ Set in `build_flags` (PlatformIO) so the library and your sketch see the same va
 | `APAPUMP_SOLAR_MAX_POOL_HYST_C` | 0.5 | Solar heating stops at Max pool, may start again below Max pool − this (°C) (since 1.3.3) |
 | `APAPUMP_HEATER_MIN_ON_SEC` / `_MIN_OFF_SEC` | 600 / 600 | Heater short-cycling guard (s) |
 | `APAPUMP_HEATER_TARGET_DEFAULT` | 28 | First-boot heater target (°C) |
+| `APAPUMP_UVC_MEASURE_SEC` | 10 | Lamp current measured from this long after switch-on (s) |
+| `APAPUMP_UVC_AVG_SEC` | 2 | Before / after current windows averaged over this time (s) |
+| `APAPUMP_UVC_AVG_MIN_N` | 5 | Fewer readings in a window → no verdict |
+| `APAPUMP_UVC_LEARN_STARTS` | 3 | Steps learned into the lamp current (1–3) |
+| `APAPUMP_UVC_MIN_STEP_A` | 0.08 | Learned lamp step below this (A, ~20 W lamp) → health stays UNKNOWN |
+| `APAPUMP_UVC_FAIL_PCT` | 50 | Step below this % of the learned one → `UVC_HEALTH_NO_CURRENT` |
+| `APAPUMP_UVC_EEPROM_ADDR` | `APAPUMP_EEPROM_ADDR + 15` | UVC lamp block (10 bytes) |
 
 ```ini
 build_flags = -DAPAPUMP_CURRENT_MIN_A=0.3f -DAPAPUMP_FILTER_BACKWASH_DELTA=1.0f
@@ -927,10 +1013,22 @@ Base address: `APAPUMP_EEPROM_ADDR` (default 520). Total: **15 bytes** (520–53
 | 5 | 525 | 2 | Yesterday's runtime (minutes) | Midnight rollover |
 | 7 | 527 | 2 | Minimum run time (seconds) | `setMinRunTime()` |
 | 9 | 529 | 2 | Clean pressure × 100 (bar; 0 = not learned) | Automatic first learn, `learnCleanPressure()`, `setCleanPressure()` |
-| 11 | 531 | 1 | Settings: bit 0 pressure ON, bits 1–2 `SolarMode`, bits 3–4 `AuxMode` | `setPressureEnabled()`, `setSolarMode()`, `setAuxMode()` |
+| 11 | 531 | 1 | Settings: bit 0 pressure ON, bits 1–2 `SolarMode`, bits 3–4 `AuxMode`, bit 5 UVC OFF (1.4.0) | `setPressureEnabled()`, `setSolarMode()`, `setAuxMode()`, `setUVCEnabled()` |
 | 12 | 532 | 1 | Max pool (°C, 0 = no limit) | `setSolarMaxPool()` |
 | 13 | 533 | 1 | Heater target (°C) | `setHeaterTarget()` |
 | 14 | 534 | 1 | Checksum (byte sum of offsets 0–13) | Corruption guard |
+
+**UVC lamp block (1.4.0)** at `APAPUMP_UVC_EEPROM_ADDR` (default 535), 10 bytes, own magic — loaded/written only
+after `enableUVC()` / `enableUVCControl()`:
+
+| Offset | Address | Bytes | Content | Written by |
+|--------|---------|-------|---------|-----------|
+| 0 | 535 | 2 | Magic `0xA5C5` | Validity marker |
+| 2 | 537 | 1 | Block version `1` | Mismatch → counters reset |
+| 3 | 538 | 2 | Lamp hours | Once per full lamp hour, `resetUVCLamp()` |
+| 5 | 540 | 2 | Lamp starts | Every lamp start |
+| 7 | 542 | 2 | Learned lamp current step (mA, 0 = not learned) | After learning, `resetUVCLamp()` |
+| 9 | 544 | 1 | Checksum (byte sum of offsets 0–8) | Corruption guard |
 
 ### Write protection and EEPROM lifespan
 
@@ -975,8 +1073,9 @@ build_flags = -DAPAPUMP_EEPROM_ADDR=535
 | 500–501 | 2 | used | APALCDGUI brightness |
 | 502–508 | 7 | used | APALCDGUI timers (default 3 slots; extends to 514 with `MAX_TIMERS=6`) |
 | 509–519 | 11 | **free** | — intentional gap before APAPUMP ¹ |
-| **520–534** | **15** | **used** | **APAPUMP** (12 bytes before 1.3.0) |
-| 535–581 | 47 | **free** | — APAPUMP expansion reserve |
+| **520–534** | **15** | **used** | **APAPUMP** settings (12 bytes before 1.3.0) |
+| **535–544** | **10** | **used** | **APAPUMP** UVC lamp block (1.4.0) |
+| 545–581 | 37 | **free** | — APAPUMP expansion reserve |
 | 582–587 | 6 | used | APASENSE (pressure zero) |
 | 588– | — | **free** | — |
 
@@ -989,6 +1088,7 @@ build_flags = -DAPAPUMP_EEPROM_ADDR=535
 | Topic | AVR (Uno/Mega) | ESP32 / ESP8266 | STM32 |
 |-------|---------------|-----------------|-------|
 | `F()` macro | Stores strings in flash | No-op (strings stay in RAM) | No-op |
+| `EEPROM.begin()` | Not needed | Called by `pump.begin()` with 600 bytes (since 1.4.0) unless already open large enough. Other `EEPROM.begin(size)` calls in the sketch must use 600 or more | Not needed |
 | `EEPROM.commit()` | Not needed | Called automatically after every `_saveEEPROM()` | Not needed |
 | EEPROM write protection | Byte-level compare (`EEPROM.update`) | Buffer-vs-flash compare at commit | Flash emulation with compare |
 | `Wire.begin()` | Call once before `pump.begin()` | Same | Same |

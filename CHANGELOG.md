@@ -1,5 +1,48 @@
 # Changelog — APAPUMP
 
+## [1.4.0] — 2026-12-10
+
+### Added
+
+- **Smart UVC lamp control** — `enableUVCControl(startDelayS, minOnMin, minOffMin)`: the lamp runs only
+  while the pump runs in `AUTO` (never in still water, off in manual modes and during a pump alarm), after a
+  start delay, with minimum ON / OFF times (fewer starts, longer lamp life).
+  `setUVCPermitCallback()` with `UVC_ALLOW` / `UVC_DENY` (after the minimum ON time) / `UVC_DENY_NOW` lets
+  the sketch decide when UV is useful (schedule, shock, water temperature).
+- **UVC ON/OFF, saved** — `setUVCEnabled()` / `isUVCEnabled()`, `isUVCOn()`. OFF keeps the lamp dark
+  (servicing). Settings byte bit 5, stored inverted: a 1.3.x block reads ON — no reset, no silent change.
+- **Lamp hours and starts** — `getUVCLampHours()`, `getUVCStarts()`, `resetUVCLamp()`; own 10-byte EEPROM
+  block at `APAPUMP_UVC_EEPROM_ADDR` (535–544) with its own magic, so the saved settings are untouched.
+- **Lamp failure detection** — with pump and lamp on one current sensor, the current step at each lamp
+  switch-on (averaged before / after windows) is learned and checked: `getUVCHealth()`
+  (`UVC_HEALTH_UNKNOWN` / `_OK` / `_NO_CURRENT`), `getUVCLampCurrent()`. Lamps below ~20 W stay UNKNOWN.
+- Constants (`#ifndef`): `APAPUMP_UVC_MEASURE_SEC`, `APAPUMP_UVC_AVG_SEC`, `APAPUMP_UVC_AVG_MIN_N`,
+  `APAPUMP_UVC_LEARN_STARTS`, `APAPUMP_UVC_MIN_STEP_A`, `APAPUMP_UVC_FAIL_PCT`, `APAPUMP_UVC_EEPROM_ADDR`.
+- New example `06_uvc_control`.
+
+### Changed
+
+- **Heater modes: the heat pump stays off while freeze protection is active** — its 5 min on / 10 min rest
+  cycles would short-cycle the compressor; beats the minimum ON time like a pump alarm. `AUX_FOLLOWER` is
+  unchanged.
+- With a UVC lamp on the current sensor (smart control): the overcurrent check and current learning pause
+  30 s after every lamp switch, and the learned lamp current is subtracted while the lamp is on.
+- `enableUVC()` (follower) unchanged; its docs now point out that the 5 s / 30 s defaults run the lamp in
+  still water.
+
+### Fixed
+
+- **ESP32 / ESP8266: settings are now saved.** The library never called `EEPROM.begin()`, so nothing survived
+  a reboot unless the sketch opened the EEPROM itself. `pump.begin()` now opens 600 bytes (the whole APA
+  address map) unless it is already open large enough. AVR and STM32 are not affected. Build-tested only.
+- Example 04: `snprintf` row could be flagged as truncated on ESP8266 (`-Wformat-truncation`) — values bounded.
+
+### Footprint
+
+- RAM +31 B in every sketch (5th flag byte, lamp members). Flash: the lamp code is reached only through a
+  hook set by `enableUVC()` / `enableUVCControl()`, so a sketch without a lamp does not link it — about
+  +0.5 KB without a lamp, +1.1 KB with the follower, +3.6 KB with smart control (AVR, examples 01 / 04 / 06).
+
 ## [1.3.3] — 2026-11-11
 
 ### Fixed

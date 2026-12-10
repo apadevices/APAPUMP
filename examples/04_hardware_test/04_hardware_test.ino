@@ -107,8 +107,9 @@ void drawHome(LiquidCrystal& lcd) {
 
     // ---- Row 1: today runtime + min run time --------------------------------
     uint16_t ran = pump.getDailyRuntimeMinutes();
+    // Values bounded to 2 digits: the row is always exactly 20 chars (and GCC can prove it).
     snprintf(buf, sizeof(buf), "Run %2uh%02um  Set %2um ",
-             ran / 60, ran % 60, (uint16_t)minRunMin);
+             (unsigned)(ran / 60 % 100), (unsigned)(ran % 60), (unsigned)((uint8_t)minRunMin % 100u));
     lcd.setCursor(0, 1); lcd.print(buf);   // "Run  0h00m  Set  5m " = 20 chars
 
     // ---- Row 2: status (cols 0–16 only; 17–19 overwritten by alert lib) -----
