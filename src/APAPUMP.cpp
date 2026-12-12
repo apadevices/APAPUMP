@@ -53,6 +53,7 @@ ApaPump::ApaPump()
     _pressureEmaCountNormal = 0;    _pressureEmaCountSolar  = 0;
     _pressurePeakPct        = 0;
     _freezeTempCb      = nullptr; _freezeThresholdC   = APAPUMP_FREEZE_THRESHOLD_C;
+    _freezeOnMin       = APAPUMP_FREEZE_ON_MIN; _freezeOffMin = APAPUMP_FREEZE_OFF_MIN;
     _flowCb            = nullptr;
     _catchupStartHour  = 0;   _catchupEndHour      = 0;
     _heaterPermitCb    = nullptr; _heaterTargetC      = APAPUMP_HEATER_TARGET_DEFAULT;
@@ -111,6 +112,7 @@ ApaPump::ApaPump(RelayDriver mode, uint8_t a,
     _pressureEmaCountNormal = 0;    _pressureEmaCountSolar  = 0;
     _pressurePeakPct        = 0;
     _freezeTempCb      = nullptr; _freezeThresholdC   = APAPUMP_FREEZE_THRESHOLD_C;
+    _freezeOnMin       = APAPUMP_FREEZE_ON_MIN; _freezeOffMin = APAPUMP_FREEZE_OFF_MIN;
     _flowCb            = nullptr;
     _catchupStartHour  = 0;   _catchupEndHour      = 0;
     _heaterPermitCb    = nullptr; _heaterTargetC      = APAPUMP_HEATER_TARGET_DEFAULT;
@@ -184,7 +186,7 @@ bool ApaPump::_heaterMode() const {
 bool ApaPump::_heaterWanted(uint32_t now) const {
     // Both beat the min-ON guard: a pump alarm (no flow = no heating), and running overheat
     // protection (AUTO, collector above safetyTemp: it already pushes hot water into the pool) (1.3.2).
-    // Freeze protection (1.4.0) also beats it: its 5 min on / 10 min rest cycle would short-cycle
+    // Freeze protection (1.4.0) also beats it: its short on / rest cycle would short-cycle
     // the heat pump, and in frost the heat pump should not run on such short pump runs anyway.
     if (_flags.alarmActive || _flags.freezeActive ||
         (_flags.solarSafetyActive && _manualMode == AUTO)) return false;
@@ -404,14 +406,14 @@ void ApaPump::update() {
     // Reuses existing _pumpStartMs / _pumpStopMs — no extra timestamp needed.
     if (_flags.freezeActive) {
         if (_flags.freezeCycleOn) {
-            // Run phase: switch to rest after FREEZE_ON_SEC from pump-on
+            // Run phase: switch to rest _freezeOnMin after pump-on (min run time still applies)
             if (_pumpState == RUNNING &&
-                now - _pumpStartMs >= (uint32_t)APAPUMP_FREEZE_ON_SEC * 1000UL)
+                now - _pumpStartMs >= (uint32_t)_freezeOnMin * 60000UL)
                 _flags.freezeCycleOn = 0;
         } else {
-            // Rest phase: switch to run after FREEZE_OFF_SEC from pump-off
+            // Rest phase: switch to run _freezeOffMin after pump-off (min OFF time still applies)
             if (_pumpState == IDLE &&
-                now - _pumpStopMs >= (uint32_t)APAPUMP_FREEZE_OFF_SEC * 1000UL)
+                now - _pumpStopMs >= (uint32_t)_freezeOffMin * 60000UL)
                 _flags.freezeCycleOn = 1;
         }
     }
@@ -1280,10 +1282,18 @@ void ApaPump::setMidnightCallback(uint32_t (*epochCb)()) {
     _flags.midnightEnabled = 1;
 }
 
-void ApaPump::enableFreezeProtection(float (*tempCb)(), float thresholdC) {
+void ApaPump::enableFreezeProtection(float (*tempCb)(), float thresholdC,
+                                     uint8_t onMin, uint8_t offMin) {
     _freezeTempCb        = tempCb;
     _freezeThresholdC    = thresholdC;
+    setFreezeCycle(onMin, offMin);
     _flags.freezeEnabled = 1;
+}
+
+void ApaPump::setFreezeCycle(uint8_t onMin, uint8_t offMin) {
+    // Read by the phase block in update() on every pass -> a change acts at once (1.5.0).
+    _freezeOnMin  = onMin  ? onMin  : 1;
+    _freezeOffMin = offMin ? offMin : 1;
 }
 
 void ApaPump::setPressurePeakAlarm(uint8_t peakPct) {

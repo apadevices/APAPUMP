@@ -5,7 +5,7 @@
 </p>
 
 **Autonomous filtration pump controller for APA Devices pool automation**
-· ![v1.4.0](https://img.shields.io/badge/version-1.4.0-blue)
+· ![v1.5.0](https://img.shields.io/badge/version-1.5.0-blue)
 · ![Platforms](https://img.shields.io/badge/platforms-AVR%20ESP8266%20ESP32%20STM32-brightgreen)
 
 ---
@@ -41,7 +41,7 @@
 - Never heats without flow: off on any pump alarm; 10-minute minimum ON/OFF against compressor short-cycling
 - `HEATER_SIMPLE` (the heat pump's own thermostat regulates) or `HEATER_FULL` (the library is the thermostat)
 - Permit hook for a cheap-tariff input
-- Off during freeze protection — its short 5/10-min cycles would short-cycle the compressor (1.4.0)
+- Off during freeze protection — its short cycles would short-cycle the compressor (1.4.0)
 
 ### UVC lamp
 - Runs only while the pump runs in AUTO, after a start delay; your permit callback decides when UV is useful
@@ -60,7 +60,7 @@
 - **Overpressure** — absolute hard limit at `maxPressure` (the filter's rated pressure); optional sudden-rise alarm
 - **Pressure monitoring can be switched off at runtime** — `setPressureEnabled(false)` for installations without a pressure sensor ([details](#pressure-sensor-optional))
 - **Learned baselines never learn a fault** — no learning while an alarm is active, nor from a dry pipe or a motor-less current sensor
-- **Freeze protection** — pool temp below 4.5 °C → cyclic run (5 min ON / 10 min rest), also below 0 °C; a missing reading never ends it; suppressed if dry-run detected
+- **Freeze protection** — pool temp below 4.5 °C → cyclic run (default 5 min ON / 10 min rest, settable and changeable while running since 1.5.0), also below 0 °C; a missing reading never ends it; suppressed if dry-run detected
 - **No-flow stub** — flow switch confirmed after settle; hardware-ready for future sensor
 - All alarms are latching — explicit `acknowledgeAlarm()` required
 
@@ -563,7 +563,7 @@ e.g. a cheap-tariff input) · the pool is not above Max pool. `HEATER_FULL` also
 reading. A 10-minute minimum ON and OFF time (`APAPUMP_HEATER_MIN_ON_SEC` / `_MIN_OFF_SEC`) protects the
 compressor — also after power-up, so the heater waits 10 min after a (re)boot; a pump alarm, a pump stop
 or running overheat protection (AUTO, collector above the safety temperature — since 1.3.2) and active freeze
-protection (its 5 min on / 10 min rest cycles would short-cycle the compressor — since 1.4.0) always switch it
+protection (its short on / rest cycles would short-cycle the compressor — since 1.4.0) always switch it
 off at once. When normal solar heating takes over, a running heat pump finishes its minimum ON time. The heater never asks for extra
 pump runs — it heats during your filtration schedule. When the heater was already off, the pump stops
 without the after-run. `FORCE_OFF` and a pump alarm also stop the pump without the after-run (since
@@ -788,12 +788,31 @@ Readings below **0.5 A** (`APAPUMP_CURRENT_MIN_A`) are ignored: they are not a m
 ```cpp
 pump.enableFreezeProtection(
     []() { return adc.getPoolTemp(); },   // pool/pipe temperature
-    4.5f                                  // threshold in °C (default)
+    4.5f,                                 // threshold in °C (default)
+    5, 30                                 // cycle: 5 min on, 30 min rest (default 5 / 10)
 );
+
+pump.setFreezeCycle(5, 5);               // change it any time, e.g. a shorter rest in hard frost (1.5.0)
 ```
 
-When pool temperature drops below the threshold, the pump **cycles** to prevent pipes from freezing: runs for `APAPUMP_FREEZE_ON_SEC` (default 5 min), rests for `APAPUMP_FREEZE_OFF_SEC` (default 10 min), and repeats until a valid reading reaches threshold + `APAPUMP_FREEZE_HYST_C` (1.0 °C). Readings below 0 °C are valid (before 1.3.0 they were ignored, so protection was off exactly when freezing). An invalid reading (−127, −1.0, 85.0) never ends an active protection — if the sensor is lost while it
-is active, the cycles go on until a valid reading returns (fail-safe in frost). Both durations are overridable via `build_flags`. A heat pump on the AUX relay stays off while freeze protection is active (1.4.0). **Dry-run interlock:** if the pressure sensor is enabled, calibrated, and indicates no water in the pipes (pressure near zero), freeze protection is suppressed — forcing the pump without water would burn the motor.
+When pool temperature drops below the threshold, the pump **cycles** to prevent pipes from freezing: runs for `onMin` (default 5 min), rests for `offMin` (default 10 min), and repeats until a valid reading reaches threshold + `APAPUMP_FREEZE_HYST_C` (1.0 °C). Readings below 0 °C are valid (before 1.3.0 they were ignored, so protection was off exactly when freezing). An invalid reading (−127, −1.0, 85.0) never ends an active protection — if the sensor is lost while it
+is active, the cycles go on until a valid reading returns (fail-safe in frost).
+
+**Choosing the cycle (1.5.0).** Both times are whole minutes, 1–255 (0 counts as 1), and are not saved — set them in
+`setup()`. `setFreezeCycle(onMin, offMin)` works at any time and acts at once: the running phase is measured against the
+new time from its start, so a shorter rest that has already passed starts the pump right away. The real run is at least
+the minimum run time (`setMinRunTime()`, default 5 min) and the real rest at least 1 min (`APAPUMP_MIN_OFF_SEC`).
+Running cost compared with a pump that runs non-stop:
+
+| Cycle (on / rest) | Pump runs | Starts per hour |
+|-------------------|-----------|-----------------|
+| 5 / 30 | 14 % | 1.7 |
+| 5 / 10 (default) | 33 % | 4 |
+| 5 / 5 | 50 % | 6 |
+
+Short cycles mean many motor starts: check your pump's maximum starts per hour.
+The library cycles only — if you want a non-stop run in hard frost, request it from your sketch (external request).
+A heat pump on the AUX relay stays off while freeze protection is active (1.4.0). **Dry-run interlock:** if the pressure sensor is enabled, calibrated, and indicates no water in the pipes (pressure near zero), freeze protection is suppressed — forcing the pump without water would burn the motor.
 
 ---
 
@@ -906,6 +925,8 @@ All five examples build on all five platforms (1.3.0). Against 1.2.0: +13–16 B
 1.4.0 (UVC lamp control): all six examples build on all five platforms, zero warnings. Against 1.3.3: +31 B RAM
 (+8–40 B on 32-bit); flash about +0.5 KB without a lamp, +1.1 KB with the follower, +3.6 KB with smart control
 (AVR — the lamp code is linked only when a UVC mode is enabled). Example 04 uses 31 494 B (97.6 %) of an Uno's flash.
+1.5.0 (settable freeze cycle): all six examples build on Mega and Uno, examples 03 and 06 on all five platforms, zero
+library warnings. Against 1.4.0: +2 B RAM (example 01: 610 B), a few bytes of flash.
 
 > The Uno row uses 29.7% RAM — that is the library with all Phase 2 features **registered** in the example. A minimal sketch (no solar, no pressure, no freeze) sits below 20%. ESP32 and ESP8266 totals include the full Arduino framework regardless of use.
 

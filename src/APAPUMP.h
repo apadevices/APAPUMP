@@ -28,7 +28,7 @@
 #include <Wire.h>
 
 // ---- Version ----------------------------------------------------------------
-#define APAPUMP_VERSION "1.4.0"
+#define APAPUMP_VERSION "1.5.0"
 
 // ---- EEPROM base address (15 bytes: 520–534) --------------------------------
 // APA library address map — do not overlap these ranges:
@@ -68,8 +68,10 @@ constexpr uint16_t APAPUMP_CURRENT_SETTLE_SEC = 30;    // seconds after pump-on 
 
 // Phase 2 — pressure safety and freeze protection
 constexpr float    APAPUMP_FREEZE_THRESHOLD_C  = 4.5f; // freeze protection activates below this pool temp (°C)
-constexpr uint16_t APAPUMP_FREEZE_ON_SEC       = 300;  // freeze cycle: pump run duration (5 min)
-constexpr uint16_t APAPUMP_FREEZE_OFF_SEC      = 600;  // freeze cycle: rest between runs (10 min)
+constexpr uint8_t  APAPUMP_FREEZE_ON_MIN       = 5;    // freeze cycle default: pump run (min), see setFreezeCycle() (1.5.0)
+constexpr uint8_t  APAPUMP_FREEZE_OFF_MIN      = 10;   // freeze cycle default: rest between runs (min) (1.5.0)
+constexpr uint16_t APAPUMP_FREEZE_ON_SEC       = APAPUMP_FREEZE_ON_MIN  * 60;  // = the DEFAULT run, kept for old sketches
+constexpr uint16_t APAPUMP_FREEZE_OFF_SEC      = APAPUMP_FREEZE_OFF_MIN * 60;  // = the DEFAULT rest, kept for old sketches
 constexpr uint8_t  APAPUMP_PRESSURE_DRYRUN_PCT = 40;   // pressure must be >= this % of EMA baseline to confirm flow
 constexpr float    APAPUMP_PRESSURE_ABS_MIN    = 0.1f; // min pressure (bar) of a running pump: dry-run limit
                                                        // before the EMA is built; lower readings are never learned
@@ -501,14 +503,22 @@ public:
     // ---- Phase 2: freeze protection, pressure safety, flow, catch-up --------
 
     /** Enable freeze protection: pump cycles ON/OFF when pool temp < thresholdC.
-     *  Cycle: APAPUMP_FREEZE_ON_SEC on, APAPUMP_FREEZE_OFF_SEC rest (default 5 min / 10 min).
+     *  Cycle: onMin on, offMin rest (default 5 min / 10 min; 1..255, 0 counts as 1). The real run is
+     *  at least the min run time (setMinRunTime(), default 5 min), the real rest at least 1 min.
      *  Dry-run interlock: if pressure is enabled and calibrated and EMA shows no flow,
      *  freeze protection is suppressed (pipes drained — forcing pump on would damage motor).
      *  tempCb returns °C; return -127.0f (or -1.0f) when the sensor is not ready. Readings below
      *  0 °C are valid. An invalid reading never ends an active protection — it ends only on a
      *  valid reading >= thresholdC + APAPUMP_FREEZE_HYST_C. */
     void enableFreezeProtection(float (*tempCb)(),
-                                float thresholdC = APAPUMP_FREEZE_THRESHOLD_C);
+                                float   thresholdC = APAPUMP_FREEZE_THRESHOLD_C,
+                                uint8_t onMin      = APAPUMP_FREEZE_ON_MIN,
+                                uint8_t offMin     = APAPUMP_FREEZE_OFF_MIN);
+
+    /** Change the freeze cycle at any time, also while protection runs (1.5.0). Acts at once: the
+     *  running phase is measured against the new time from its start (a shorter rest that has already
+     *  passed starts the pump now). 1..255 min, 0 counts as 1. Not saved: set it again after boot. */
+    void setFreezeCycle(uint8_t onMin, uint8_t offMin);
 
     /** Enable a SUDDEN-rise alarm at peakPct % above the learned pressure baseline.
      *  Example: setPressurePeakAlarm(20) fires PUMP_ALARM_HIGH_PRESSURE when pressure
@@ -655,6 +665,8 @@ private:
     // ---- Freeze protection --------------------------------------------------
     float  (*_freezeTempCb)();        // pool/pipe temperature callback (°C; -1.0f = not ready)
     float    _freezeThresholdC;       // freeze protection activates below this temperature
+    uint8_t  _freezeOnMin;            // freeze cycle: run phase (min, 1..255) (1.5.0)
+    uint8_t  _freezeOffMin;           // freeze cycle: rest phase (min, 1..255) (1.5.0)
 
     // ---- Heater / valve -----------------------------------------------------
     bool   (*_heaterPermitCb)();      // heater allowed while true (nullptr = always)

@@ -1,4 +1,4 @@
-# APAPUMP API Reference — v1.4.0
+# APAPUMP API Reference — v1.5.0
 
 ## Quick-start examples
 
@@ -811,14 +811,42 @@ Register a Unix epoch callback for real midnight detection. Without it, a millis
 
 ```cpp
 void enableFreezeProtection(float (*tempCb)(),
-                             float thresholdC = APAPUMP_FREEZE_THRESHOLD_C);
+                             float   thresholdC = APAPUMP_FREEZE_THRESHOLD_C,
+                             uint8_t onMin      = APAPUMP_FREEZE_ON_MIN,    // 5
+                             uint8_t offMin     = APAPUMP_FREEZE_OFF_MIN);  // 10
 ```
 
-Enable freeze protection at Priority 4. When `tempCb()` returns a value below `thresholdC` (default 4.5 °C), the pump **cycles** to prevent pipe freeze: it runs for `APAPUMP_FREEZE_ON_SEC` (5 min), then rests for `APAPUMP_FREEZE_OFF_SEC` (10 min), repeating until a valid reading reaches `thresholdC + APAPUMP_FREEZE_HYST_C` (1.0 °C). Brief periodic circulation is sufficient to prevent freezing and saves significant energy over continuous operation. `tempCb` returns °C; readings below 0 °C are valid (since 1.3.0 — before, protection was off exactly below 0 °C). Return `-127.0f` (or `-1.0f`) while the sensor is not ready: an invalid reading never starts **or ends** a protection.
+Enable freeze protection at Priority 4. When `tempCb()` returns a value below `thresholdC` (default 4.5 °C), the pump **cycles** to prevent pipe freeze: it runs for `onMin` (default 5 min), then rests for `offMin` (default 10 min), repeating until a valid reading reaches `thresholdC + APAPUMP_FREEZE_HYST_C` (1.0 °C). Brief periodic circulation is sufficient to prevent freezing and saves significant energy over continuous operation. `tempCb` returns °C; readings below 0 °C are valid (since 1.3.0 — before, protection was off exactly below 0 °C). Return `-127.0f` (or `-1.0f`) while the sensor is not ready: an invalid reading never starts **or ends** a protection.
 
 **Dry-run interlock:** if `enablePressure()` is active, pressure is calibrated, and the EMA baseline confirms no water in the pipes, freeze protection is suppressed — forcing the pump on dry would damage the motor.
 
 A heat pump on the AUX relay (heater modes) stays off while freeze protection is active (1.4.0).
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `tempCb` | `float (*)()` | — | Temperature in °C; `-127.0f` / `-1.0f` = not ready |
+| `thresholdC` | `float` | 4.5 | Protection starts below this, ends at this + 1.0 |
+| `onMin` | `uint8_t` | 5 | Run phase, minutes 1–255 (0 counts as 1); the real run is at least the min run time |
+| `offMin` | `uint8_t` | 10 | Rest phase, minutes 1–255 (0 counts as 1); the real rest is at least 1 min |
+
+The cycle is not saved: set it in `setup()` after every boot. Old two-argument calls keep 5 / 10.
+
+---
+
+### `setFreezeCycle()` (1.5.0)
+
+```cpp
+void setFreezeCycle(uint8_t onMin, uint8_t offMin);
+```
+
+Changes the freeze cycle at any time, also while protection runs. Acts at once: the running phase is compared with the
+new time from its start — a shorter rest that has already passed starts the pump now, a longer rest extends the current
+one. Same range and limits as in `enableFreezeProtection()`. Can be called before or after `begin()`.
+
+```cpp
+// Example: shorter rest in hard frost (air temperature from your own sensor)
+pump.setFreezeCycle(5, airC < -5.0f ? 5 : 30);
+```
 
 ---
 
@@ -953,15 +981,17 @@ Use it for your own first-boot defaults: `if (!pump.hasSavedSettings()) pump.set
 
 | Constant | Value | Description |
 |----------|-------|-------------|
-| `APAPUMP_VERSION` | `"1.4.0"` | Library version string |
+| `APAPUMP_VERSION` | `"1.5.0"` | Library version string |
 | `APAPUMP_MIN_OFF_SEC` | 60 | Minimum pause after pump stops (non-manual) |
 | `APAPUMP_MIN_RUN_SEC` | 300 | Default minimum run time before stopping |
 | `APAPUMP_VALVE_PULSE_MS` | 500 | Default pulse width for `VALVE_PULSE` mode |
 | `APAPUMP_CURRENT_SAMPLE_MS` | 10 000 | EMA sample interval (ms) — current + pressure |
 | `APAPUMP_CURRENT_SETTLE_SEC` | 30 | Seconds after pump-on before EMA sampling starts |
 | `APAPUMP_FREEZE_THRESHOLD_C` | 4.5 | Default freeze protection temperature (°C) |
-| `APAPUMP_FREEZE_ON_SEC` | 300 | Freeze cycle: pump run duration (5 min) |
-| `APAPUMP_FREEZE_OFF_SEC` | 600 | Freeze cycle: rest between runs (10 min) |
+| `APAPUMP_FREEZE_ON_MIN` | 5 | Default freeze run phase (min) — `enableFreezeProtection()` default (1.5.0) |
+| `APAPUMP_FREEZE_OFF_MIN` | 10 | Default freeze rest phase (min) (1.5.0) |
+| `APAPUMP_FREEZE_ON_SEC` | 300 | = `APAPUMP_FREEZE_ON_MIN` × 60, the DEFAULT only (kept for old sketches) |
+| `APAPUMP_FREEZE_OFF_SEC` | 600 | = `APAPUMP_FREEZE_OFF_MIN` × 60, the DEFAULT only (kept for old sketches) |
 | `APAPUMP_PRESSURE_DRYRUN_PCT` | 40 | Pressure must be ≥ this % of EMA baseline to confirm flow |
 | `APAPUMP_PRESSURE_ABS_MIN` | 0.1 | Minimum pressure (bar) of a running pump: dry-run limit before the EMA builds; lower readings are never learned |
 | `APAPUMP_HEATER_TARGET_MIN` / `_MAX` | 15 / 40 | `setHeaterTarget()` range (°C) |

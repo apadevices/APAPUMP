@@ -1,5 +1,27 @@
 # Changelog — APAPUMP
 
+## [1.5.0] — 2026-12-12
+
+### Added
+
+- **Settable freeze cycle** — `enableFreezeProtection(tempCb, thresholdC, onMin, offMin)`: run and rest time in
+  minutes (1–255, 0 counts as 1). Defaults 5 / 10, so existing two-argument calls behave exactly as before.
+- **`setFreezeCycle(onMin, offMin)`** — change the cycle at any time, also while protection runs; acts at once (e.g. a
+  shorter rest in hard frost). Not saved: set it in `setup()`.
+- Constants `APAPUMP_FREEZE_ON_MIN` (5) and `APAPUMP_FREEZE_OFF_MIN` (10).
+
+### Changed
+
+- `APAPUMP_FREEZE_ON_SEC` / `APAPUMP_FREEZE_OFF_SEC` stay, derived from the new constants; they now only mean the
+  default, not the live cycle.
+
+### Fixed
+
+- Docs: the freeze durations were described as overridable via `build_flags` — they never were (`constexpr`). Use
+  `enableFreezeProtection()` / `setFreezeCycle()` instead.
+
+RAM +2 B. No EEPROM change.
+
 ## [1.4.0] — 2026-12-10
 
 ### Added
