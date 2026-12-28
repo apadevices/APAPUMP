@@ -1,4 +1,5 @@
 #include "APAPUMP.h"
+#include <EEPROM.h>   // only here: in the header it warned "defined but not used" in sketches
 
 // ---- EMA / safety constants (implementation detail) -------------------------
 static constexpr uint8_t  CURRENT_COLD_START_SAMPLES  = 5;
@@ -882,8 +883,9 @@ void ApaPump::setActiveLow() { _flags.activeLow = 1; }
 void ApaPump::setExtraOutput(uint8_t pcfBit, bool on) {
     if (!_flags.usePcf || pcfBit < 4 || pcfBit > 7) return;
     bool pcfHigh = _flags.activeLow ? !on : on;
-    if (pcfHigh) _pcfState |=  (1 << pcfBit);
-    else         _pcfState &= ~(1 << pcfBit);
+    uint8_t next = pcfHigh ? (uint8_t)(_pcfState | (1 << pcfBit)) : (uint8_t)(_pcfState & ~(1 << pcfBit));
+    if (next == _pcfState) return;   // no change -> no I2C write (safe to call every loop)
+    _pcfState = next;
     if (_flags.ready) _writePcf();
 }
 

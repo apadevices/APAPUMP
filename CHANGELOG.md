@@ -1,5 +1,15 @@
 # Changelog — APAPUMP
 
+## [1.5.1] — 2026-12-28
+
+### Fixed
+
+- **`setExtraOutput()` wrote the relay chip on every call**, even when the output did not change — a sketch that set
+  an extension relay every `loop()` or every second caused needless I2C traffic. It now writes only when the state
+  really changes. No API change, no RAM change.
+- **`'EEPROM' defined but not used` warning** in every sketch: `<EEPROM.h>` is now included only by the library
+  `.cpp`. A sketch that uses EEPROM itself includes `<EEPROM.h>` (as before).
+
 ## [1.5.0] — 2026-12-12
 
 ### Added

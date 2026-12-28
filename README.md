@@ -5,7 +5,7 @@
 </p>
 
 **Autonomous filtration pump controller for APA Devices pool automation**
-· ![v1.5.0](https://img.shields.io/badge/version-1.5.0-blue)
+· ![v1.5.1](https://img.shields.io/badge/version-1.5.1-blue)
 · ![Platforms](https://img.shields.io/badge/platforms-AVR%20ESP8266%20ESP32%20STM32-brightgreen)
 
 ---

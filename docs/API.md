@@ -1,4 +1,4 @@
-# APAPUMP API Reference — v1.5.0
+# APAPUMP API Reference — v1.5.1
 
 ## Quick-start examples
 
@@ -143,7 +143,7 @@ void setExtraOutput(uint8_t pcfBit, bool on);
 bool getExtraOutput(uint8_t pcfBit) const;
 ```
 
-Control an extension relay on PCF bits 4–7 (optional lights/equipment board). Bit state is preserved on every APAPUMP relay write. No-op in DIRECT mode or if `pcfBit` is outside 4–7.
+Control an extension relay on PCF bits 4–7 (optional lights/equipment board). Bit state is preserved on every APAPUMP relay write. Since 1.5.1 the PCF is written only when the state really changes, so it is safe to call `setExtraOutput()` every `loop()` (no I2C traffic while nothing changes). No-op in DIRECT mode or if `pcfBit` is outside 4–7.
 
 ---
 
@@ -981,7 +981,7 @@ Use it for your own first-boot defaults: `if (!pump.hasSavedSettings()) pump.set
 
 | Constant | Value | Description |
 |----------|-------|-------------|
-| `APAPUMP_VERSION` | `"1.5.0"` | Library version string |
+| `APAPUMP_VERSION` | `"1.5.1"` | Library version string |
 | `APAPUMP_MIN_OFF_SEC` | 60 | Minimum pause after pump stops (non-manual) |
 | `APAPUMP_MIN_RUN_SEC` | 300 | Default minimum run time before stopping |
 | `APAPUMP_VALVE_PULSE_MS` | 500 | Default pulse width for `VALVE_PULSE` mode |

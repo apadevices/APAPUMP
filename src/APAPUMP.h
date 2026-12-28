@@ -24,11 +24,10 @@
 #pragma once
 
 #include <Arduino.h>
-#include <EEPROM.h>
 #include <Wire.h>
 
 // ---- Version ----------------------------------------------------------------
-#define APAPUMP_VERSION "1.5.0"
+#define APAPUMP_VERSION "1.5.1"
 
 // ---- EEPROM base address (15 bytes: 520–534) --------------------------------
 // APA library address map — do not overlap these ranges:
@@ -255,6 +254,7 @@ public:
 
     /** Control an extension relay on PCF bits 4–7 (optional lights/equipment board).
      *  Bit state is tracked inside _pcfState — preserved on every APAPUMP relay write.
+     *  Writes the PCF only when the state really changes (1.5.1) — safe to call every loop().
      *  No-op if pcfBit is outside 4–7 range or in DIRECT mode. */
     void setExtraOutput(uint8_t pcfBit, bool on);
 
